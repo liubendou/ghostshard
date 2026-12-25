@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ghostshard_core::{
-    CoreError, FetchedShard, ProbeSlot, ReceivedMessage, Session, SubstrateAdapter,
-    SubstrateError, SubstrateId,
+    CoreError, FetchedShard, ProbeSlot, ReceivedMessage, Session, SubstrateAdapter, SubstrateError,
+    SubstrateId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -267,21 +267,22 @@ impl ShardRouter {
 
             join_set.spawn(async move {
                 let t0 = Instant::now();
-                let status = match tokio::time::timeout(put_timeout, adapter.put_shard(shard.put_request))
-                    .await
-                {
-                    Ok(Ok(receipt)) => ShardDispatchStatus::Stored {
-                        replicas_confirmed: receipt.replicas_confirmed,
-                        latency_ms: receipt.latency_ms,
-                    },
-                    Ok(Err(err)) => ShardDispatchStatus::Failed {
-                        error: err.to_string(),
-                        latency_ms: t0.elapsed().as_millis() as u64,
-                    },
-                    Err(_) => ShardDispatchStatus::TimedOut {
-                        latency_ms: t0.elapsed().as_millis() as u64,
-                    },
-                };
+                let status =
+                    match tokio::time::timeout(put_timeout, adapter.put_shard(shard.put_request))
+                        .await
+                    {
+                        Ok(Ok(receipt)) => ShardDispatchStatus::Stored {
+                            replicas_confirmed: receipt.replicas_confirmed,
+                            latency_ms: receipt.latency_ms,
+                        },
+                        Ok(Err(err)) => ShardDispatchStatus::Failed {
+                            error: err.to_string(),
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                        },
+                        Err(_) => ShardDispatchStatus::TimedOut {
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                        },
+                    };
                 PutTaskResult {
                     shard_index,
                     coordinate_label,
@@ -316,7 +317,8 @@ impl ShardRouter {
                 if matches!(res.status, ShardDispatchStatus::Stored { .. }) {
                     stored_count += 1;
                     if stored_count >= need_k && grace_deadline.is_none() {
-                        grace_deadline = Some(tokio::time::Instant::now() + self.config.post_quorum_grace);
+                        grace_deadline =
+                            Some(tokio::time::Instant::now() + self.config.post_quorum_grace);
                     }
                 }
                 outcomes.push(ShardDispatchOutcome {
@@ -428,7 +430,8 @@ impl ShardRouter {
 
             join_set.spawn(async move {
                 let t0 = Instant::now();
-                let outcome = match tokio::time::timeout(get_timeout, adapter.get_shard(req)).await {
+                let outcome = match tokio::time::timeout(get_timeout, adapter.get_shard(req)).await
+                {
                     Ok(res) => res,
                     Err(_) => Err(SubstrateError::Timeout),
                 };

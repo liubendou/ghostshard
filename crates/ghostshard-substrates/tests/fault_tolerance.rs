@@ -39,8 +39,12 @@ async fn balanced_placement_splits_9_shards_as_4_plus_5_for_total_single_carrier
     let mut bob = Session::from_invite(&invite, cfg).unwrap();
 
     // Check exact 4 + 5 split.
-    let dht_count = (0..9u8).filter(|&i| router.substrate_index_for(i, 9) == 0).count();
-    let relay_count = (0..9u8).filter(|&i| router.substrate_index_for(i, 9) == 1).count();
+    let dht_count = (0..9u8)
+        .filter(|&i| router.substrate_index_for(i, 9) == 0)
+        .count();
+    let relay_count = (0..9u8)
+        .filter(|&i| router.substrate_index_for(i, 9) == 1)
+        .count();
     assert_eq!((dht_count, relay_count), (4, 5));
 
     // Scenario 1: Entire BT DHT carrier goes 100% offline -> 5 shards on relay carrier (>= 3) deliver 100%!
@@ -57,7 +61,10 @@ async fn balanced_placement_splits_9_shards_as_4_plus_5_for_total_single_carrier
 
     let poll1 = router.poll_receive(&mut bob).await.unwrap();
     assert_eq!(poll1.delivered_messages.len(), 1);
-    assert_eq!(poll1.delivered_messages[0].plaintext, b"survives-full-dht-blackout");
+    assert_eq!(
+        poll1.delivered_messages[0].plaintext,
+        b"survives-full-dht-blackout"
+    );
 
     // Scenario 2: Restore DHT, kill ENTIRE blind relay pool -> 4 shards on DHT (>= 3) deliver 100%!
     dht_sim.set_fault_profile(FaultProfile::default());
@@ -74,7 +81,10 @@ async fn balanced_placement_splits_9_shards_as_4_plus_5_for_total_single_carrier
 
     let poll2 = router.poll_receive(&mut alice).await.unwrap();
     assert_eq!(poll2.delivered_messages.len(), 1);
-    assert_eq!(poll2.delivered_messages[0].plaintext, b"survives-full-relay-blackout");
+    assert_eq!(
+        poll2.delivered_messages[0].plaintext,
+        b"survives-full-relay-blackout"
+    );
 }
 
 #[tokio::test]
@@ -165,7 +175,10 @@ async fn early_termination_stops_probing_slow_carrier_once_fast_carrier_reaches_
 
     let poll = router.poll_receive(&mut bob).await.unwrap();
     assert_eq!(poll.delivered_messages.len(), 1);
-    assert_eq!(poll.delivered_messages[0].plaintext, b"early-termination-check");
+    assert_eq!(
+        poll.delivered_messages[0].plaintext,
+        b"early-termination-check"
+    );
     // Must return well under 1,000ms because early termination aborts slow probes once k=3 verify!
     assert!(
         poll.latency_ms < 800,

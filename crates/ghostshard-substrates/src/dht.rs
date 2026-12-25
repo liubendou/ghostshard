@@ -129,10 +129,13 @@ impl SubstrateAdapter for MainlineDhtAdapter {
             Some(&salt),
         );
 
-        let outcome = tokio::time::timeout(self.config.put_timeout, self.dht.put_mutable(item, None))
-            .await
-            .map_err(|_| SubstrateError::Timeout)?
-            .map_err(|e| SubstrateError::TransportUnavailable(format!("dht put_mutable: {e}")))?;
+        let outcome =
+            tokio::time::timeout(self.config.put_timeout, self.dht.put_mutable(item, None))
+                .await
+                .map_err(|_| SubstrateError::Timeout)?
+                .map_err(|e| {
+                    SubstrateError::TransportUnavailable(format!("dht put_mutable: {e}"))
+                })?;
 
         Ok(PutReceipt {
             substrate_id: self.id(),
@@ -230,7 +233,11 @@ mod tests {
         let mut bob = Session::from_invite(&invite, cfg).unwrap();
 
         let rep = alice_router
-            .send_message(&mut alice, b"zero-server-bep44-udp-dht-works", 1_766_720_000)
+            .send_message(
+                &mut alice,
+                b"zero-server-bep44-udp-dht-works",
+                1_766_720_000,
+            )
             .await
             .unwrap();
         assert!(rep.quorum_met);

@@ -37,13 +37,14 @@ impl MockRelayHandle {
     }
 }
 
+type RelayStore = Arc<RwLock<HashMap<(String, u64, String), StoredEvent>>>;
+
 /// Spawns a strict NIP-01/78 loopback WebSocket relay that verifies SHA-256 event IDs AND BIP-340 Schnorr signatures!
 async fn spawn_strict_nip01_relay() -> MockRelayHandle {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("ws://{addr}");
-    let store: Arc<RwLock<HashMap<(String, u64, String), StoredEvent>>> =
-        Arc::new(RwLock::new(HashMap::new()));
+    let store: RelayStore = Arc::new(RwLock::new(HashMap::new()));
     let stored_count = Arc::new(RwLock::new(0usize));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -203,7 +204,11 @@ async fn blind_relay_pool_delivers_over_strict_nip01_websocket_and_survives_rela
 
     // Round 1: All 3 strict BIP-340 NIP-01 relays online.
     let rep1 = router
-        .send_message(&mut alice, b"hello-over-strict-nip01-blind-wall", 1_766_710_000)
+        .send_message(
+            &mut alice,
+            b"hello-over-strict-nip01-blind-wall",
+            1_766_710_000,
+        )
         .await
         .unwrap();
     assert_eq!(rep1.stored_count, 9);
@@ -218,7 +223,11 @@ async fn blind_relay_pool_delivers_over_strict_nip01_websocket_and_survives_rela
     // Round 2: Kill relay #1 completely -> remaining 2 relays still deliver 100%!
     r1.stop();
     let rep2 = router
-        .send_message(&mut bob, b"survives-relay-death-with-pq-ratchet", 1_766_710_005)
+        .send_message(
+            &mut bob,
+            b"survives-relay-death-with-pq-ratchet",
+            1_766_710_005,
+        )
         .await
         .unwrap();
     assert!(rep2.quorum_met);
@@ -233,7 +242,10 @@ async fn blind_relay_pool_delivers_over_strict_nip01_websocket_and_survives_rela
     // Ensure events were actually distributed across multiple relays (not dumped onto 1).
     let c2 = *r2.stored_count.read().unwrap();
     let c3 = *r3.stored_count.read().unwrap();
-    assert!(c2 > 0 && c3 > 0, "expected spread across relays: r2={c2}, r3={c3}");
+    assert!(
+        c2 > 0 && c3 > 0,
+        "expected spread across relays: r2={c2}, r3={c3}"
+    );
 
     r2.stop();
     r3.stop();

@@ -1,8 +1,5 @@
 #![deny(missing_docs)]
-#![cfg_attr(
-    test,
-    allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)
-)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 //! `ghostshard-substrates`: Pluggable zero-server public-network carriers and concurrent shard router.
 
 /// Rotating zero-registration public NIP-01 WebSocket blind-wall pool adapter.
@@ -22,12 +19,11 @@ pub use router::{
     ShardDispatchStatus, ShardFetchOutcome, ShardRouter,
 };
 
-/// Default curated pool of independent, zero-registration public NIP-01 relays used as stateless blind walls.
+/// Default curated pool of live-verified independent, zero-registration public NIP-01 relays
+/// used as stateless blind walls (users may override or disable via `--pure-p2p`).
 pub const DEFAULT_PUBLIC_BLIND_RELAYS: &[&str] = &[
-    "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
     "wss://relay.snort.social",
-    "wss://offchain.pub",
-    "wss://nostr.mom",
+    "wss://nostr.bitcoiner.social",
 ];

@@ -230,7 +230,11 @@ impl SubstrateAdapter for MemoryFaultySubstrate {
             .write()
             .map_err(|_| SubstrateError::TransportUnavailable("lock poisoned".into()))?;
 
-        let stored = guard.store.get(&req.coordinate).cloned().unwrap_or_default();
+        let stored = guard
+            .store
+            .get(&req.coordinate)
+            .cloned()
+            .unwrap_or_default();
         if stored.is_empty() {
             return Err(SubstrateError::NotFound);
         }
