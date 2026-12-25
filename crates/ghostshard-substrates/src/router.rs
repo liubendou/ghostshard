@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ghostshard_core::{
-    CoreError, FetchedShard, ProbeSlot, ReceivedMessage, Session, SubstrateAdapter, SubstrateError,
-    SubstrateId,
+    CoreError, FetchedShard, OutboundMessage, ProbeSlot, ReceivedMessage, Session,
+    SubstrateAdapter, SubstrateError, SubstrateId, ThresholdConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -247,10 +247,20 @@ impl ShardRouter {
         plaintext: &[u8],
         now_secs: u64,
     ) -> Result<DispatchReport, RouterError> {
-        let wall_start = Instant::now();
-        let threshold_k = session.config().threshold_k();
-        let total_n = session.config().total_n();
+        let cfg = session.config();
         let outbound = session.seal_message(plaintext, now_secs)?;
+        self.dispatch_outbound(outbound, cfg).await
+    }
+
+    /// Concurrently fans out an already-sealed [`OutboundMessage`] across all active substrates.
+    pub async fn dispatch_outbound(
+        &self,
+        outbound: OutboundMessage,
+        cfg: ThresholdConfig,
+    ) -> Result<DispatchReport, RouterError> {
+        let wall_start = Instant::now();
+        let threshold_k = cfg.threshold_k();
+        let total_n = cfg.total_n();
 
         let mut join_set: JoinSet<PutTaskResult> = JoinSet::new();
         let mut expected_meta: Vec<(u8, String, SubstrateId)> =

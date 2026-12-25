@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GhostShard Cryptographic Workbench</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+            <rect x="2" y="2" width="4.5" height="4.5" fill="#0c6b53"></rect>
+            <rect x="7.75" y="2" width="4.5" height="4.5" fill="#0c6b53" opacity="0.4"></rect>
+            <rect x="13.5" y="2" width="4.5" height="4.5" fill="#224c9b"></rect>
+            <rect x="2" y="7.75" width="4.5" height="4.5" fill="#0c6b53" opacity="0.4"></rect>
+            <rect x="7.75" y="7.75" width="4.5" height="4.5" fill="#0c6b53"></rect>
+            <rect x="13.5" y="7.75" width="4.5" height="4.5" fill="#224c9b" opacity="0.45"></rect>
+            <rect x="2" y="13.5" width="4.5" height="4.5" fill="#224c9b" opacity="0.45"></rect>
+            <rect x="7.75" y="13.5" width="4.5" height="4.5" fill="#224c9b"></rect>
+            <rect x="13.5" y="13.5" width="4.5" height="4.5" fill="#0c6b53"></rect>
+          </svg>
+        </span>
+        <span class="brand-title">GhostShard</span>
+        <span class="brand-subtitle">3-of-9 post-quantum shard workbench</span>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="segmented" role="radiogroup" aria-label="Transport carrier mode">
+          <input type="radio" id="mode-sandbox" name="transport-mode" value="sandbox" checked>
+          <label for="mode-sandbox">Sandbox carriers</label>
+          <input type="radio" id="mode-live" name="transport-mode" value="live">
+          <label for="mode-live">Live public net</label>
+        </div>
+
+        <button type="button" id="btn-health" class="btn-secondary">Probe live carriers</button>
+        <button type="button" id="btn-reset" class="btn-secondary">Reset session</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+  <main class="workbench">
+    <section class="column column-left" aria-label="Messaging and carrier fault controls">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Encrypted peer channel</h2>
+          <span id="channel-summary" class="panel-meta">846 B uniform wire shards, ML-KEM-768 + X25519</span>
+        </div>
+
+        <div id="chat-log" class="chat-log" aria-live="polite" aria-label="Decrypted message transcript"></div>
+
+        <form id="send-form" class="composer">
+          <div class="composer-row">
+            <div class="segmented" role="radiogroup" aria-label="Active sender">
+              <input type="radio" id="sender-bob" name="sender-peer" value="bob" checked>
+              <label for="sender-bob">Bob to Alice</label>
+              <input type="radio" id="sender-alice" name="sender-peer" value="alice">
+              <label for="sender-alice">Alice to Bob</label>
+            </div>
+
+            <label class="sr-only" for="quick-sample">Sample payload</label>
+            <select id="quick-sample" class="select-input">
+              <option value="">Insert test payload...</option>
+              <option value="Meet at Pier 7 at 19:30. Rotate dead-drop coordinates immediately.">Standard dispatch</option>
+              <option value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">Repeated byte entropy test (60x A)</option>
+              <option value="你好六本豆，这是一条穿过零服务器公海碎纸通道的后量子加密中文消息。">Chinese UTF-8 post-quantum payload</option>
+              <option value="<img src=x onerror=alert(1)> <script>void(0)</script>">XSS literal safety probe</option>
+            </select>
+          </div>
+
+          <div class="composer-input-row">
+            <label class="sr-only" for="msg-input">Message plaintext</label>
+            <input
+              id="msg-input"
+              type="text"
+              class="text-input"
+              maxlength="1800"
+              placeholder="Write a message to encrypt, shred into 9 shards, and scatter..."
+              autocomplete="off"
+              required
+            >
+            <button type="submit" id="btn-send" class="btn-primary">Encrypt and scatter</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Adversarial carrier control</h2>
+          <label class="sr-only" for="fault-preset">Fault injection preset</label>
+          <select id="fault-preset" class="select-input">
+            <option value="healthy">Healthy dual carriers</option>
+            <option value="kill-a">Kill Carrier A (BT DHT blackout)</option>
+            <option value="kill-b">Kill Carrier B (Relay blackout)</option>
+            <option value="chaos-a">Carrier A dead + 40% poison on B</option>
+            <option value="double-blackout">Double blackout (quorum failure)</option>
+          </select>
+        </div>
+
+        <p id="carrier-mode-note" class="section-note">
+          Sandbox carriers simulate heterogeneous public networks deterministically. Cutting an entire carrier still preserves 4 or 5 honest shards above the k=3 threshold.
+        </p>
+
+        <div id="carrier-controls" class="carrier-list"></div>
+
+        <div id="live-health-block" class="health-block" hidden>
+          <h3>Live public carrier probe results</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Carrier</th>
+                  <th>Endpoint</th>
+                  <th>Status</th>
+                  <th>RTT</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="health-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Post-quantum ratchet ledger</h2>
+          <span class="panel-meta">Domain-separated epoch seeds</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Peer</th>
+                <th>Role</th>
+                <th>TX epoch / seq</th>
+                <th>RX epoch / seq</th>
+                <th>Active probe slots</th>
+              </tr>
+            </thead>
+            <tbody id="ratchet-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="column column-right" aria-label="Shard pipeline and cryptographic proofs">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Live 9-shard coordinate pipeline</h2>
+          <span id="trace-meta" class="panel-meta">Awaiting first dispatch</span>
+        </div>
+
+        <div id="pipeline-svg-wrap" class="pipeline-svg-wrap" aria-label="Visual shard routing topology"></div>
+
+        <div id="shard-matrix" class="shard-matrix" aria-label="Nine uniform 846-byte wire shards"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Interactive threshold proof</h2>
+          <span class="panel-meta">Runs real Rust GF(256) Shamir + Reed-Solomon</span>
+        </div>
+
+        <p class="section-note">
+          Select any combination of shards from the latest message below. Fewer than 3 shards mathematically yield zero plaintext bits; any 3 valid shards reconstruct cleanly.
+        </p>
+
+        <div id="proof-selector" class="proof-selector" role="group" aria-label="Select shards for reconstruction proof"></div>
+
+        <div class="proof-actions">
+          <label class="checkbox-inline" for="tamper-select">
+            <span>Flip 1 bit in shard:</span>
+            <select id="tamper-select" class="select-input">
+              <option value="">None (intact wire blobs)</option>
+            </select>
+          </label>
+          <button type="button" id="btn-prove" class="btn-primary">Verify selected subset</button>
+        </div>
+
+        <div id="proof-output" class="proof-output" role="status" aria-live="polite">
+          Select shards and run verification to execute a real ghostshard-core reconstruction check.
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Wire shard forensic inspector</h2>
+          <span id="inspector-meta" class="panel-meta">Click any shard above to inspect its 846-byte wire payload</span>
+        </div>
+
+        <div id="inspector-facts" class="facts-grid"></div>
+
+        <div class="entropy-row">
+          <span class="entropy-label">Measured Shannon entropy</span>
+          <div class="entropy-track" aria-hidden="true">
+            <div id="entropy-fill" class="entropy-fill"></div>
+          </div>
+          <span id="entropy-value" class="entropy-value">0.000 / 8.000 bits/B</span>
+        </div>
+
+        <pre id="hex-dump" class="hex-dump" aria-label="846-byte uniform ciphertext hex dump">No shard selected.</pre>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Protocol audit feed</h2>
+          <span class="panel-meta">Zero plaintext or key material emitted</span>
+        </div>
+
+        <div id="audit-feed" class="audit-feed" aria-label="Sanitized protocol core telemetry"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

@@ -4,6 +4,7 @@ members = [
     "crates/ghostshard-core",
     "crates/ghostshard-substrates",
     "crates/ghostshard-cli",
+    "crates/ghostshard-viz",
 ]
 
 [workspace.package]
