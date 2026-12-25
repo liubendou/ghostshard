@@ -262,6 +262,26 @@ pub enum ShardRejectReason {
     Replay,
 }
 
+/// Computes empirical Shannon entropy in bits per byte (`0.0..=8.0`) for telemetry and randomness checks.
+pub fn shannon_entropy_bits_per_byte(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in data {
+        counts[usize::from(b)] += 1;
+    }
+    let len = data.len() as f64;
+    let mut entropy = 0.0f64;
+    for &count in &counts {
+        if count > 0 {
+            let p = (count as f64) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
 /// Sanitized, secret-free protocol telemetry event stream for `probe-cli` and `live-visualizer`.
 /// Strictly forbidden from ever containing plaintext, secret keys, or private signing material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -27,7 +27,9 @@ pub mod types;
 pub use error::{CoreError, SubstrateError};
 pub use hopping::{CoordinateRxTracker, CoordinateTxChain, DEFAULT_LOOKAHEAD_WINDOW, ShardTarget};
 pub use ratchet::{HybridRatchet, PAIRING_INVITE_BYTES, PairingInvite};
-pub use session::{OutboundMessage, OutboundShard, ProbeSlot, ReceivedMessage, Session};
+pub use session::{
+    OutboundMessage, OutboundShard, ProbeSlot, ReceivedMessage, Session, SessionSummary,
+};
 pub use substrate::{
     EphemeralWriteAuth, FetchedShard, GetShardRequest, PutReceipt, PutShardRequest,
     SubstrateAdapter,
@@ -37,4 +39,5 @@ pub use types::{
     MIN_THRESHOLD_K, PROTOCOL_VERSION, PeerRole, ProtocolEvent, RS_CHUNK_BYTES, RawShardBlob,
     SHARD_META_BYTES, SHARD_NONCE_BYTES, SHARD_PLAINTEXT_BYTES, SHARD_TAG_BYTES, SHARD_WIRE_BYTES,
     SecretBytes32, ShardCoordinate, ShardRejectReason, SubstrateId, ThresholdConfig,
+    shannon_entropy_bits_per_byte,
 };

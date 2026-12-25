@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::erasure::ShardSealContext;
@@ -178,6 +179,46 @@ impl CoordinateTxChain {
         self.ratchet_epoch = next_epoch;
         self.next_seq = 0;
     }
+
+    pub(crate) fn export_snapshot(&self) -> CoordinateTxSnapshot {
+        CoordinateTxSnapshot {
+            coord_chain_key: *self.coord_chain_key.as_bytes(),
+            ratchet_epoch: self.ratchet_epoch,
+            next_seq: self.next_seq,
+        }
+    }
+
+    pub(crate) fn from_snapshot(snap: CoordinateTxSnapshot, config: ThresholdConfig) -> Self {
+        Self {
+            coord_chain_key: SecretBytes32::from_bytes(snap.coord_chain_key),
+            ratchet_epoch: snap.ratchet_epoch,
+            next_seq: snap.next_seq,
+            config,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct CoordinateTxSnapshot {
+    pub(crate) coord_chain_key: [u8; 32],
+    pub(crate) ratchet_epoch: u32,
+    pub(crate) next_seq: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct EpochRxSnapshot {
+    pub(crate) epoch: u32,
+    pub(crate) coord_chain_key: [u8; 32],
+    pub(crate) next_expected_seq: u64,
+    #[zeroize(skip)]
+    pub(crate) skipped_seqs: Vec<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CoordinateRxSnapshot {
+    pub(crate) active: EpochRxSnapshot,
+    pub(crate) history: Vec<EpochRxSnapshot>,
+    pub(crate) lookahead_window: u64,
 }
 
 impl fmt::Debug for CoordinateTxChain {
@@ -278,6 +319,44 @@ impl CoordinateRxTracker {
     /// Returns the active ratchet epoch.
     pub const fn active_epoch(&self) -> u32 {
         self.active.epoch
+    }
+
+    /// Returns the next expected message sequence number in the active epoch.
+    pub const fn next_expected_seq(&self) -> u64 {
+        self.active.next_expected_seq
+    }
+
+    pub(crate) fn export_snapshot(&self) -> CoordinateRxSnapshot {
+        let to_snap = |s: &EpochRxState| EpochRxSnapshot {
+            epoch: s.epoch,
+            coord_chain_key: *s.coord_chain_key.as_bytes(),
+            next_expected_seq: s.next_expected_seq,
+            skipped_seqs: s.skipped_seqs.iter().copied().collect(),
+        };
+        CoordinateRxSnapshot {
+            active: to_snap(&self.active),
+            history: self.history.iter().map(to_snap).collect(),
+            lookahead_window: self.lookahead_window,
+        }
+    }
+
+    pub(crate) fn from_snapshot(snap: CoordinateRxSnapshot, config: ThresholdConfig) -> Self {
+        let from_snap = |s: EpochRxSnapshot| EpochRxState {
+            epoch: s.epoch,
+            coord_chain_key: SecretBytes32::from_bytes(s.coord_chain_key),
+            next_expected_seq: s.next_expected_seq,
+            skipped_seqs: s.skipped_seqs.iter().copied().collect(),
+        };
+        let mut history = VecDeque::with_capacity(MAX_HISTORY_EPOCHS);
+        for old in snap.history.into_iter().take(MAX_HISTORY_EPOCHS) {
+            history.push_back(from_snap(old));
+        }
+        Self {
+            active: from_snap(snap.active),
+            history,
+            config,
+            lookahead_window: snap.lookahead_window.max(1),
+        }
     }
 
     /// Returns `(epoch, seq)` slots that the receiver should probe across substrates.

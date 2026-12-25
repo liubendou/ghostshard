@@ -1,17 +1,61 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
 use crate::erasure::{self, ShardSealContext, VerifiedShard};
 use crate::error::CoreError;
-use crate::hopping::{CoordinateRxTracker, CoordinateTxChain, DEFAULT_LOOKAHEAD_WINDOW};
-use crate::ratchet::{HybridRatchet, PairingInvite};
+use crate::hopping::{
+    CoordinateRxSnapshot, CoordinateRxTracker, CoordinateTxChain, CoordinateTxSnapshot,
+    DEFAULT_LOOKAHEAD_WINDOW,
+};
+use crate::ratchet::{HybridRatchet, HybridRatchetSnapshot, PairingInvite};
 use crate::substrate::{GetShardRequest, PutShardRequest};
 use crate::types::{
-    PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, ShardRejectReason, ThresholdConfig,
+    PROTOCOL_VERSION, PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, SecretBytes32,
+    ShardRejectReason, ThresholdConfig,
 };
 
 const MAX_PARTIAL_BUFFERS: usize = 48;
 const MAX_BUFFERED_EVENTS: usize = 1024;
+const STATE_MAGIC: &[u8; 8] = b"GSSTATE1";
+const STATE_KDF_DOMAIN: &str = "ghostshard.v1.state_at_rest";
+const STATE_KDF_ROUNDS: u32 = 65_536;
+const STATE_HEADER_BYTES: usize = 8 + 1 + 4 + 32 + 24; // magic + ver + rounds + salt + nonce = 69B
+
+/// Sanitized, secret-free status snapshot of a [`Session`] safe for CLI inspection and UI display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// Local pairing role (`Initiator` or `Responder`).
+    pub role: PeerRole,
+    /// Active `(k, n)` threshold configuration.
+    pub threshold_k: u8,
+    /// Total shards `n` per message.
+    pub total_n: u8,
+    /// Current outgoing ratchet epoch.
+    pub tx_epoch: u32,
+    /// Next outgoing message sequence number inside `tx_epoch`.
+    pub tx_next_seq: u64,
+    /// Current incoming ratchet epoch.
+    pub rx_epoch: u32,
+    /// Next expected incoming message sequence inside `rx_epoch`.
+    pub rx_next_expected_seq: u64,
+    /// Number of active sliding-window slots currently probed.
+    pub active_probe_slots: usize,
+    /// Number of partially accumulated message buffers waiting for `k` shards.
+    pub pending_partial_slots: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionSnapshot {
+    config: ThresholdConfig,
+    ratchet: HybridRatchetSnapshot,
+    tx_coords: CoordinateTxSnapshot,
+    rx_coords: CoordinateRxSnapshot,
+}
 
 /// One sealed outgoing shard ready to be dispatched to a `SubstrateAdapter`.
 #[derive(Debug, Clone)]
@@ -385,6 +429,121 @@ impl Session {
         std::mem::take(&mut self.events)
     }
 
+    /// Returns a sanitized, secret-free summary of the current session state.
+    pub fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            role: self.role(),
+            threshold_k: self.config.threshold_k(),
+            total_n: self.config.total_n(),
+            tx_epoch: self.tx_epoch(),
+            tx_next_seq: self.tx_coords.next_seq(),
+            rx_epoch: self.rx_epoch(),
+            rx_next_expected_seq: self.rx_coords.next_expected_seq(),
+            active_probe_slots: self.rx_coords.active_probe_slots().len(),
+            pending_partial_slots: self.partial_buffers.len(),
+        }
+    }
+
+    /// Exports the full session ratchet & coordinate state encrypted at rest with `passphrase`.
+    ///
+    /// Uses 65,536-round BLAKE3 key stretching over a fresh 32-byte CSPRNG salt and
+    /// `XChaCha20-Poly1305` authenticated encryption so state files can safely persist across
+    /// process restarts and 24h+ overnight offline windows.
+    pub fn export_sealed_state(&self, passphrase: &[u8]) -> Result<Vec<u8>, CoreError> {
+        let snapshot = SessionSnapshot {
+            config: self.config,
+            ratchet: self.ratchet.export_snapshot(),
+            tx_coords: self.tx_coords.export_snapshot(),
+            rx_coords: self.rx_coords.export_snapshot(),
+        };
+        let mut plaintext = serde_json::to_vec(&snapshot)
+            .map_err(|_| CoreError::CryptoFailure("session snapshot serialization failed"))?;
+
+        let mut salt = [0u8; 32];
+        let mut nonce_bytes = [0u8; 24];
+        getrandom::fill(&mut salt)
+            .map_err(|_| CoreError::CryptoFailure("os csprng unavailable for state salt"))?;
+        getrandom::fill(&mut nonce_bytes)
+            .map_err(|_| CoreError::CryptoFailure("os csprng unavailable for state nonce"))?;
+
+        let key = derive_state_key(passphrase, &salt, STATE_KDF_ROUNDS);
+        let mut header = Vec::with_capacity(STATE_HEADER_BYTES);
+        header.extend_from_slice(STATE_MAGIC);
+        header.push(PROTOCOL_VERSION);
+        header.extend_from_slice(&STATE_KDF_ROUNDS.to_be_bytes());
+        header.extend_from_slice(&salt);
+        header.extend_from_slice(&nonce_bytes);
+
+        let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+        let ciphertext = cipher
+            .encrypt(
+                &XNonce::from(nonce_bytes),
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .map_err(|_| {
+                plaintext.zeroize();
+                CoreError::CryptoFailure("state seal encryption failed")
+            })?;
+        plaintext.zeroize();
+
+        let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Authenticates and restores a [`Session`] previously exported by [`Self::export_sealed_state`].
+    pub fn import_sealed_state(sealed: &[u8], passphrase: &[u8]) -> Result<Self, CoreError> {
+        if sealed.len() <= STATE_HEADER_BYTES + 16 {
+            return Err(CoreError::AuthenticationFailed);
+        }
+        let (header, ciphertext) = sealed.split_at(STATE_HEADER_BYTES);
+        if &header[0..8] != STATE_MAGIC || header[8] != PROTOCOL_VERSION {
+            return Err(CoreError::AuthenticationFailed);
+        }
+        let rounds = u32::from_be_bytes([header[9], header[10], header[11], header[12]]);
+        if rounds == 0 || rounds > 2_000_000 {
+            return Err(CoreError::AuthenticationFailed);
+        }
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&header[13..45]);
+        let mut nonce_bytes = [0u8; 24];
+        nonce_bytes.copy_from_slice(&header[45..69]);
+
+        let key = derive_state_key(passphrase, &salt, rounds);
+        let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+        let mut plaintext = cipher
+            .decrypt(
+                &XNonce::from(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: header,
+                },
+            )
+            .map_err(|_| CoreError::AuthenticationFailed)?;
+
+        let snapshot: SessionSnapshot = serde_json::from_slice(&plaintext).map_err(|_| {
+            plaintext.zeroize();
+            CoreError::AuthenticationFailed
+        })?;
+        plaintext.zeroize();
+
+        let ratchet = HybridRatchet::from_snapshot(snapshot.ratchet, snapshot.config)?;
+        let tx_coords = CoordinateTxChain::from_snapshot(snapshot.tx_coords, snapshot.config);
+        let rx_coords = CoordinateRxTracker::from_snapshot(snapshot.rx_coords, snapshot.config);
+        Ok(Self {
+            config: snapshot.config,
+            ratchet,
+            tx_coords,
+            rx_coords,
+            partial_buffers: BTreeMap::new(),
+            events: Vec::new(),
+        })
+    }
+
     fn push_event(&mut self, event: ProtocolEvent) {
         if self.events.len() >= MAX_BUFFERED_EVENTS {
             self.events.remove(0);
@@ -403,6 +562,23 @@ impl fmt::Debug for Session {
             .field("partial_slots", &self.partial_buffers.len())
             .finish()
     }
+}
+
+fn derive_state_key(passphrase: &[u8], salt: &[u8; 32], rounds: u32) -> SecretBytes32 {
+    let mut hasher = blake3::Hasher::new_derive_key(STATE_KDF_DOMAIN);
+    hasher.update(salt);
+    hasher.update(&(passphrase.len() as u64).to_be_bytes());
+    hasher.update(passphrase);
+    let mut state = *hasher.finalize().as_bytes();
+    for round in 0..rounds {
+        let mut step = blake3::Hasher::new_keyed(&state);
+        step.update(salt);
+        step.update(&round.to_be_bytes());
+        state = *step.finalize().as_bytes();
+    }
+    let key = SecretBytes32::from_bytes(state);
+    state.zeroize();
+    key
 }
 
 fn select_winning_indices(shards: &[VerifiedShard], k: usize) -> Vec<u8> {

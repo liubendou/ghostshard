@@ -4,8 +4,9 @@ use std::fmt;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ml_kem::array::Array;
-use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
-use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768};
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
+use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -142,24 +143,109 @@ struct ReceiverKeySlot {
     ek_id: u32,
     x25519_sk: X25519StaticSecret,
     x25519_pk: [u8; 32],
+    mlkem_seed: Vec<u8>,
     mlkem_dk: DecapsulationKey<MlKem768>,
     mlkem_ek_bytes: Vec<u8>,
 }
 
+impl Drop for ReceiverKeySlot {
+    fn drop(&mut self) {
+        self.mlkem_seed.zeroize();
+    }
+}
+
 impl ReceiverKeySlot {
-    fn generate(ek_id: u32) -> Self {
+    fn generate(ek_id: u32) -> Result<Self, CoreError> {
         let x25519_sk = X25519StaticSecret::random();
+        let mut seed_raw = [0u8; 64];
+        getrandom::fill(&mut seed_raw)
+            .map_err(|_| CoreError::CryptoFailure("os csprng unavailable for ml-kem seed"))?;
+        let slot = Self::from_parts(ek_id, x25519_sk, &seed_raw)?;
+        seed_raw.zeroize();
+        Ok(slot)
+    }
+
+    fn from_parts(
+        ek_id: u32,
+        x25519_sk: X25519StaticSecret,
+        mlkem_seed_bytes: &[u8],
+    ) -> Result<Self, CoreError> {
+        if mlkem_seed_bytes.len() != 64 {
+            return Err(CoreError::InvalidParameters("ml-kem seed must be 64 bytes"));
+        }
+        let seed_arr = Seed::try_from(mlkem_seed_bytes)
+            .map_err(|_| CoreError::InvalidParameters("malformed ml-kem seed"))?;
+        let mlkem_dk = DecapsulationKey::<MlKem768>::from_seed(seed_arr);
+        let mlkem_ek_bytes = mlkem_dk.encapsulation_key().to_bytes().as_slice().to_vec();
         let x25519_pk = X25519PublicKey::from(&x25519_sk).to_bytes();
-        let (mlkem_dk, mlkem_ek) = MlKem768::generate_keypair();
-        let mlkem_ek_bytes = mlkem_ek.to_bytes().as_slice().to_vec();
-        Self {
+        Ok(Self {
             ek_id,
             x25519_sk,
             x25519_pk,
+            mlkem_seed: mlkem_seed_bytes.to_vec(),
             mlkem_dk,
             mlkem_ek_bytes,
+        })
+    }
+
+    fn export_snapshot(&self) -> ReceiverSlotSnapshot {
+        ReceiverSlotSnapshot {
+            ek_id: self.ek_id,
+            x25519_sk: self.x25519_sk.to_bytes(),
+            mlkem_seed: self.mlkem_seed.clone(),
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct ReceiverSlotSnapshot {
+    ek_id: u32,
+    x25519_sk: [u8; 32],
+    mlkem_seed: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PeerReceiverSnapshot {
+    ek_id: u32,
+    x25519_pk: [u8; 32],
+    mlkem_ek_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct PendingUpgradeSnapshot {
+    target_epoch: u32,
+    mix_secret: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct ContentTxSnapshot {
+    chain_key: [u8; 32],
+    epoch: u32,
+    next_seq: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ContentRxEpochSnapshot {
+    epoch: u32,
+    chain_key: [u8; 32],
+    next_chain_seq: u64,
+    skipped_keys: Vec<(u64, [u8; 32])>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct HybridRatchetSnapshot {
+    role: PeerRole,
+    root_secret: [u8; 32],
+    tx: ContentTxSnapshot,
+    rx_active: ContentRxEpochSnapshot,
+    rx_history: Vec<ContentRxEpochSnapshot>,
+    my_receiver: ReceiverSlotSnapshot,
+    prev_receiver: Option<ReceiverSlotSnapshot>,
+    peer_receiver: Option<PeerReceiverSnapshot>,
+    last_kem_peer_ek_id: Option<u32>,
+    pending_tx_upgrade: Option<PendingUpgradeSnapshot>,
+    need_advertise_ek: bool,
+    last_sent_was_kem: bool,
 }
 
 struct PeerReceiverKey {
@@ -295,7 +381,7 @@ impl HybridRatchet {
     /// Generates a new `Initiator` ratchet together with an out-of-band `PairingInvite`.
     pub fn new_initiator(config: ThresholdConfig) -> Result<(Self, PairingInvite), CoreError> {
         let root_secret = SecretBytes32::random()?;
-        let my_receiver = ReceiverKeySlot::generate(0);
+        let my_receiver = ReceiverKeySlot::generate(0)?;
         let invite = PairingInvite {
             root_secret: root_secret.clone(),
             initiator_x25519_pk: my_receiver.x25519_pk,
@@ -315,7 +401,7 @@ impl HybridRatchet {
     /// Creates the matching `Responder` ratchet by consuming an out-of-band `PairingInvite`.
     pub fn from_invite(invite: &PairingInvite, config: ThresholdConfig) -> Result<Self, CoreError> {
         let peer_ek = parse_mlkem_ek(&invite.initiator_mlkem768_ek)?;
-        let my_receiver = ReceiverKeySlot::generate(0);
+        let my_receiver = ReceiverKeySlot::generate(0)?;
         let peer_receiver = PeerReceiverKey {
             ek_id: 0,
             x25519_pk: invite.initiator_x25519_pk,
@@ -646,10 +732,8 @@ impl HybridRatchet {
 
                     // Rotate our local ML-KEM-768 + X25519 receiver slot for post-compromise security.
                     let next_ek_id = self.my_receiver.ek_id.saturating_add(1);
-                    let old_slot = std::mem::replace(
-                        &mut self.my_receiver,
-                        ReceiverKeySlot::generate(next_ek_id),
-                    );
+                    let new_slot = ReceiverKeySlot::generate(next_ek_id)?;
+                    let old_slot = std::mem::replace(&mut self.my_receiver, new_slot);
                     self.prev_receiver = Some(old_slot);
                     self.need_advertise_ek = true;
                 }
@@ -718,6 +802,115 @@ impl HybridRatchet {
             let _ = self.rx_history.pop_front();
         }
         self.rx_history.push_back(prev);
+    }
+
+    pub(crate) fn export_snapshot(&self) -> HybridRatchetSnapshot {
+        let rx_snap = |e: &ContentRxEpoch| ContentRxEpochSnapshot {
+            epoch: e.epoch,
+            chain_key: *e.chain_key.as_bytes(),
+            next_chain_seq: e.next_chain_seq,
+            skipped_keys: e
+                .skipped_keys
+                .iter()
+                .map(|(&seq, k)| (seq, *k.as_bytes()))
+                .collect(),
+        };
+        HybridRatchetSnapshot {
+            role: self.role,
+            root_secret: *self.root_secret.as_bytes(),
+            tx: ContentTxSnapshot {
+                chain_key: *self.tx.chain_key.as_bytes(),
+                epoch: self.tx.epoch,
+                next_seq: self.tx.next_seq,
+            },
+            rx_active: rx_snap(&self.rx_active),
+            rx_history: self.rx_history.iter().map(rx_snap).collect(),
+            my_receiver: self.my_receiver.export_snapshot(),
+            prev_receiver: self
+                .prev_receiver
+                .as_ref()
+                .map(ReceiverKeySlot::export_snapshot),
+            peer_receiver: self.peer_receiver.as_ref().map(|p| PeerReceiverSnapshot {
+                ek_id: p.ek_id,
+                x25519_pk: p.x25519_pk,
+                mlkem_ek_bytes: p.mlkem_ek.to_bytes().as_slice().to_vec(),
+            }),
+            last_kem_peer_ek_id: self.last_kem_peer_ek_id,
+            pending_tx_upgrade: self
+                .pending_tx_upgrade
+                .as_ref()
+                .map(|p| PendingUpgradeSnapshot {
+                    target_epoch: p.target_epoch,
+                    mix_secret: *p.mix_secret.as_bytes(),
+                }),
+            need_advertise_ek: self.need_advertise_ek,
+            last_sent_was_kem: self.last_sent_was_kem,
+        }
+    }
+
+    pub(crate) fn from_snapshot(
+        snap: HybridRatchetSnapshot,
+        config: ThresholdConfig,
+    ) -> Result<Self, CoreError> {
+        let restore_rx = |s: ContentRxEpochSnapshot| ContentRxEpoch {
+            epoch: s.epoch,
+            chain_key: SecretBytes32::from_bytes(s.chain_key),
+            next_chain_seq: s.next_chain_seq,
+            skipped_keys: s
+                .skipped_keys
+                .into_iter()
+                .take(MAX_SKIPPED_SLOTS)
+                .map(|(seq, k)| (seq, SecretBytes32::from_bytes(k)))
+                .collect(),
+        };
+        let my_receiver = ReceiverKeySlot::from_parts(
+            snap.my_receiver.ek_id,
+            X25519StaticSecret::from(snap.my_receiver.x25519_sk),
+            &snap.my_receiver.mlkem_seed,
+        )?;
+        let prev_receiver = match snap.prev_receiver {
+            Some(ref prev) => Some(ReceiverKeySlot::from_parts(
+                prev.ek_id,
+                X25519StaticSecret::from(prev.x25519_sk),
+                &prev.mlkem_seed,
+            )?),
+            None => None,
+        };
+        let peer_receiver = match snap.peer_receiver {
+            Some(peer) => Some(PeerReceiverKey {
+                ek_id: peer.ek_id,
+                x25519_pk: peer.x25519_pk,
+                mlkem_ek: parse_mlkem_ek(&peer.mlkem_ek_bytes)?,
+            }),
+            None => None,
+        };
+        let mut rx_history = VecDeque::with_capacity(MAX_HISTORY_EPOCHS);
+        for old in snap.rx_history.into_iter().take(MAX_HISTORY_EPOCHS) {
+            rx_history.push_back(restore_rx(old));
+        }
+
+        Ok(Self {
+            role: snap.role,
+            config,
+            root_secret: SecretBytes32::from_bytes(snap.root_secret),
+            tx: ContentTxChain {
+                chain_key: SecretBytes32::from_bytes(snap.tx.chain_key),
+                epoch: snap.tx.epoch,
+                next_seq: snap.tx.next_seq,
+            },
+            rx_active: restore_rx(snap.rx_active),
+            rx_history,
+            my_receiver,
+            prev_receiver,
+            peer_receiver,
+            last_kem_peer_ek_id: snap.last_kem_peer_ek_id,
+            pending_tx_upgrade: snap.pending_tx_upgrade.as_ref().map(|p| PendingTxUpgrade {
+                target_epoch: p.target_epoch,
+                mix_secret: SecretBytes32::from_bytes(p.mix_secret),
+            }),
+            need_advertise_ek: snap.need_advertise_ek,
+            last_sent_was_kem: snap.last_sent_was_kem,
+        })
     }
 }
 
