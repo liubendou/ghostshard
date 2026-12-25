@@ -1,0 +1,27 @@
+[package]
+name = "ghostshard-substrates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pluggable public-network carriers (BT Mainline DHT BEP-44, rotating blind relays, fault simulator) and concurrent shard router for GhostShard."
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.23.1"
+blake3 = "1.8.9"
+futures-util = "0.3"
+ghostshard-core = { path = "../ghostshard-core" }
+hex = "0.4.3"
+k256 = { version = "0.14.0", features = ["schnorr", "getrandom"] }
+mainline = "8.0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+zeroize = "1.9.2"
+
+[lints]
+workspace = true

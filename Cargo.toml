@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/ghostshard-core"]
+members = [
+    "crates/ghostshard-core",
+    "crates/ghostshard-substrates",
+]
 
 [workspace.package]
 version = "0.1.0"
