@@ -6,6 +6,10 @@
 pub mod blind_relay;
 /// BitTorrent Mainline DHT (BEP-44 Mutable Items) zero-server carrier adapter.
 pub mod dht;
+/// Live carrier and relay health diagnostics.
+pub mod health;
+/// Zero-internet local Wi-Fi / LAN UDP multicast shard gossip carrier.
+pub mod lan_gossip;
 /// Deterministic fault- and adversary-injecting in-memory carrier.
 pub mod memory;
 /// Concurrent multi-substrate shard router with balanced placement and early-termination receive.
@@ -13,6 +17,10 @@ pub mod router;
 
 pub use blind_relay::{BLIND_RELAY_EVENT_KIND, BlindRelayConfig, BlindRelayPoolAdapter};
 pub use dht::{BEP44_MAX_VALUE_BYTES, MainlineDhtAdapter, MainlineDhtConfig};
+pub use health::{CarrierHealthEntry, probe_bittorrent_dht, probe_blind_relays};
+pub use lan_gossip::{
+    DEFAULT_LAN_MULTICAST_ADDR, DEFAULT_LAN_MULTICAST_PORT, LanGossipAdapter, LanGossipConfig,
+};
 pub use memory::{FaultProfile, MemoryFaultySubstrate, MemoryStats};
 pub use router::{
     DispatchReport, PlacementStrategy, PollReport, RouterConfig, RouterError, ShardDispatchOutcome,
