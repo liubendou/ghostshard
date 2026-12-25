@@ -12,6 +12,8 @@
 pub mod erasure;
 /// Unified error enums for protocol core and substrate boundaries.
 pub mod error;
+/// Clock-drift-free coordinate hopping ratchet and lookahead receive tracker.
+pub mod hopping;
 /// Domain-separated BLAKE3 key derivation helpers.
 pub mod kdf;
 /// Constant-time GF(256) Shamir `(k, n)` threshold secret sharing.
