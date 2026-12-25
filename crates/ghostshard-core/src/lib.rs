@@ -1,4 +1,8 @@
 #![deny(missing_docs)]
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! `ghostshard-core`: Zero-server, post-quantum, erasure-coded coordinate-hopping messaging kernel.
 //!
 //! This crate is strictly pure-Rust with zero network I/O dependencies. Pluggable public-network
@@ -6,6 +10,10 @@
 
 /// Unified error enums for protocol core and substrate boundaries.
 pub mod error;
+/// Domain-separated BLAKE3 key derivation helpers.
+pub mod kdf;
+/// Constant-time GF(256) Shamir `(k, n)` threshold secret sharing.
+pub mod shamir;
 /// Protocol constants, branded newtypes, threshold configuration, and sanitized telemetry events.
 pub mod types;
 
