@@ -1,0 +1,18 @@
+#![deny(missing_docs)]
+//! `ghostshard-core`: Zero-server, post-quantum, erasure-coded coordinate-hopping messaging kernel.
+//!
+//! This crate is strictly pure-Rust with zero network I/O dependencies. Pluggable public-network
+//! carriers live in downstream crates and implement the `SubstrateAdapter` boundary contract.
+
+/// Unified error enums for protocol core and substrate boundaries.
+pub mod error;
+/// Protocol constants, branded newtypes, threshold configuration, and sanitized telemetry events.
+pub mod types;
+
+pub use error::{CoreError, SubstrateError};
+pub use types::{
+    DEFAULT_THRESHOLD_K, DEFAULT_TOTAL_SHARDS_N, MAX_RAW_SHARD_BYTES, MAX_TOTAL_SHARDS_N,
+    MIN_THRESHOLD_K, PROTOCOL_VERSION, PeerRole, ProtocolEvent, RS_CHUNK_BYTES, RawShardBlob,
+    SHARD_META_BYTES, SHARD_NONCE_BYTES, SHARD_PLAINTEXT_BYTES, SHARD_TAG_BYTES, SHARD_WIRE_BYTES,
+    SecretBytes32, ShardCoordinate, ShardRejectReason, SubstrateId, ThresholdConfig,
+};
