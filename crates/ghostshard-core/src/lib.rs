@@ -8,6 +8,8 @@
 //! This crate is strictly pure-Rust with zero network I/O dependencies. Pluggable public-network
 //! carriers live in downstream crates and implement the `SubstrateAdapter` boundary contract.
 
+/// Threshold Shamir + Reed-Solomon 846-byte authenticated shard codec.
+pub mod erasure;
 /// Unified error enums for protocol core and substrate boundaries.
 pub mod error;
 /// Domain-separated BLAKE3 key derivation helpers.
