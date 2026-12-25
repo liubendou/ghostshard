@@ -5,6 +5,17 @@
 )]
 //! `ghostshard-substrates`: Pluggable zero-server public-network carriers and concurrent shard router.
 
+/// Deterministic fault- and adversary-injecting in-memory carrier.
+pub mod memory;
+/// Concurrent multi-substrate shard router with balanced placement and early-termination receive.
+pub mod router;
+
+pub use memory::{FaultProfile, MemoryFaultySubstrate, MemoryStats};
+pub use router::{
+    DispatchReport, PlacementStrategy, PollReport, RouterConfig, RouterError, ShardDispatchOutcome,
+    ShardDispatchStatus, ShardFetchOutcome, ShardRouter,
+};
+
 /// Default curated pool of independent, zero-registration public NIP-01 relays used as stateless blind walls.
 pub const DEFAULT_PUBLIC_BLIND_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
