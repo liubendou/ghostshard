@@ -727,9 +727,7 @@ h3 {
   font-size: var(--text-sm);
   font-family: var(--font-mono);
   color: var(--ink-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-all;
 }
 
 .entropy-row {
@@ -783,7 +781,7 @@ h3 {
 
 /* Audit feed */
 .audit-feed {
-  max-height: 190px;
+  max-height: 240px;
   overflow-y: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);

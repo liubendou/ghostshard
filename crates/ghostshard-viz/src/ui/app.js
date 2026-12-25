@@ -855,7 +855,7 @@ async function applyFaultPreset(presetKey) {
     ],
     "chaos-a": [
       { carrier: "a", offline: true, drop_rate: 0, poison_rate: 0, extra_latency_ms: 0 },
-      { carrier: "b", offline: false, drop_rate: 0, poison_rate: 0.4, extra_latency_ms: 0 },
+      { carrier: "b", offline: false, drop_rate: 0, poison_rate: 0.6, extra_latency_ms: 0 },
     ],
     "double-blackout": [
       { carrier: "a", offline: true, drop_rate: 0, poison_rate: 0, extra_latency_ms: 0 },
@@ -1030,6 +1030,9 @@ async function init() {
   wireEvents();
   try {
     const snap = await apiJson("/api/state", { method: "GET" });
+    if (snap.messages.length && snap.messages[snap.messages.length - 1].sender === "bob") {
+      el.senderAlice.checked = true;
+    }
     renderAll(snap);
   } catch (err) {
     showBanner("Failed to load workbench state: " + err.message);

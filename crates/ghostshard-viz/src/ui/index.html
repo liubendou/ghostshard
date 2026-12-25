@@ -79,7 +79,7 @@
               type="text"
               class="text-input"
               maxlength="1800"
-              placeholder="Write a message to encrypt, shred into 9 shards, and scatter..."
+              placeholder="Type a message to shred into 9 shards..."
               autocomplete="off"
               required
             >
@@ -96,7 +96,7 @@
             <option value="healthy">Healthy dual carriers</option>
             <option value="kill-a">Kill Carrier A (BT DHT blackout)</option>
             <option value="kill-b">Kill Carrier B (Relay blackout)</option>
-            <option value="chaos-a">Carrier A dead + 40% poison on B</option>
+            <option value="chaos-a">Carrier A dead + 60% poison on B</option>
             <option value="double-blackout">Double blackout (quorum failure)</option>
           </select>
         </div>
@@ -146,6 +146,15 @@
             <tbody id="ratchet-tbody"></tbody>
           </table>
         </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Protocol audit feed</h2>
+          <span class="panel-meta">Zero plaintext or key material emitted</span>
+        </div>
+
+        <div id="audit-feed" class="audit-feed" aria-label="Sanitized protocol core telemetry"></div>
       </div>
     </section>
 
@@ -205,15 +214,6 @@
         </div>
 
         <pre id="hex-dump" class="hex-dump" aria-label="846-byte uniform ciphertext hex dump">No shard selected.</pre>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <h2>Protocol audit feed</h2>
-          <span class="panel-meta">Zero plaintext or key material emitted</span>
-        </div>
-
-        <div id="audit-feed" class="audit-feed" aria-label="Sanitized protocol core telemetry"></div>
       </div>
     </section>
   </main>
