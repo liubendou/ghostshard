@@ -46,9 +46,24 @@ pub const DEFAULT_TOTAL_SHARDS_N: u8 = 9;
 
 /// Validated `(k, n)` threshold erasure-coding configuration (`2 <= k < n <= 32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawThresholdConfig")]
 pub struct ThresholdConfig {
     k: u8,
     n: u8,
+}
+
+#[derive(Deserialize)]
+struct RawThresholdConfig {
+    k: u8,
+    n: u8,
+}
+
+impl TryFrom<RawThresholdConfig> for ThresholdConfig {
+    type Error = CoreError;
+
+    fn try_from(raw: RawThresholdConfig) -> Result<Self, Self::Error> {
+        Self::new(raw.k, raw.n)
+    }
 }
 
 impl ThresholdConfig {
@@ -172,7 +187,16 @@ impl SubstrateId {
 
 /// Bounded, untrusted or sealed wire shard bytes crossing the `SubstrateAdapter` boundary.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>")]
 pub struct RawShardBlob(Vec<u8>);
+
+impl TryFrom<Vec<u8>> for RawShardBlob {
+    type Error = CoreError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::new(bytes)
+    }
+}
 
 impl RawShardBlob {
     /// Validates boundary length (`1..=MAX_RAW_SHARD_BYTES`) and wraps raw wire bytes.

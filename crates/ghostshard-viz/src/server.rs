@@ -1,6 +1,8 @@
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
+};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,7 +20,8 @@ const APP_JS: &str = include_str!("ui/app.js");
 
 const CSP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// Constructs the complete Axum router with strict security headers and 16 KiB body limit.
+/// Constructs the complete Axum router with strict security headers, CSRF/DNS-rebinding guards,
+/// and a 16 KiB request body ceiling.
 pub fn build_router(state: WorkbenchState) -> Router {
     Router::new()
         .route("/", get(serve_index))
@@ -32,13 +35,110 @@ pub fn build_router(state: WorkbenchState) -> Router {
         .route("/api/health", post(post_health))
         .route("/api/reset", post(post_reset))
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn(security_guard_middleware))
         .with_state(state)
 }
 
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let bare = trimmed
+        .rsplit_once(':')
+        .filter(|(_, p)| p.parse::<u16>().is_ok())
+        .map_or(trimmed, |(h, _)| h);
+    bare == "127.0.0.1" || bare.eq_ignore_ascii_case("localhost")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| origin.trim().strip_prefix("https://"))
+    else {
+        return false;
+    };
+    !rest.contains('/') && is_loopback_host(rest)
+}
+
+async fn security_guard_middleware(req: Request, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
-    let mut response = next.run(req).await;
+
+    // 1. DNS Rebinding defense: reject non-loopback `Host` headers whenever present.
+    if let Some(host_val) = req.headers().get(HOST) {
+        let host_ok = host_val.to_str().is_ok_and(is_loopback_host);
+        if !host_ok {
+            return apply_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "forbidden host header" })),
+                )
+                    .into_response(),
+                true,
+            );
+        }
+    }
+
+    // 2. Cross-origin CSRF defense for all state-mutating POST routes.
+    if req.method() == Method::POST {
+        if let Some(sfs) = req.headers().get("sec-fetch-site") {
+            let allowed = sfs
+                .to_str()
+                .is_ok_and(|v| v == "same-origin" || v == "none");
+            if !allowed {
+                return apply_security_headers(
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "cross-site request blocked" })),
+                    )
+                        .into_response(),
+                    true,
+                );
+            }
+        }
+        if let Some(origin) = req.headers().get(ORIGIN)
+            && !origin.to_str().is_ok_and(is_loopback_origin)
+        {
+            return apply_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "cross-origin request blocked" })),
+                )
+                    .into_response(),
+                true,
+            );
+        }
+        let is_json_ct = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        if !is_json_ct {
+            return apply_security_headers(
+                (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    Json(
+                        json!({ "error": "POST requests require Content-Type: application/json" }),
+                    ),
+                )
+                    .into_response(),
+                true,
+            );
+        }
+    }
+
+    let response = next.run(req).await;
+    apply_security_headers(response, is_api)
+}
+
+fn apply_security_headers(mut response: Response, is_api: bool) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         CONTENT_SECURITY_POLICY,

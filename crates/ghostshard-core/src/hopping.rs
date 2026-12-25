@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use k256::schnorr::SigningKey as Bip340SigningKey;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -25,6 +26,7 @@ const DOMAIN_INIT_R2I_COORD: &str = "ghostshard.v1.init.r2i.coord";
 const DOMAIN_ADVANCE_EPOCH: &str = "ghostshard.v1.coord.advance_epoch";
 const DOMAIN_COORD_DERIVE: &str = "ghostshard.v1.coord.derive";
 const DOMAIN_ED25519_SEED: &str = "ghostshard.v1.coord.ed25519_seed";
+const DOMAIN_BIP340_SEED: &str = "ghostshard.v1.coord.bip340_seed";
 const DOMAIN_SHARD_AEAD: &str = "ghostshard.v1.coord.shard_aead";
 const DOMAIN_SUBSTRATE_SEED: &str = "ghostshard.v1.coord.substrate_seed";
 
@@ -41,8 +43,12 @@ pub struct ShardTarget {
     pub coordinate: ShardCoordinate,
     /// Ephemeral one-time Ed25519 verifying key bytes (32B).
     pub ephemeral_verifying_key: [u8; 32],
+    /// Ephemeral one-time BIP-340 x-only public key bytes (32B) pinning blind-relay authors.
+    pub ephemeral_schnorr_xonly_key: [u8; 32],
     /// Present only on TX targets; stripped on RX targets.
     ephemeral_signing_seed: Option<SecretBytes32>,
+    /// Present only on TX targets; stripped on RX targets.
+    ephemeral_bip340_seed: Option<SecretBytes32>,
     /// Per-coordinate XChaCha20-Poly1305 key.
     shard_aead_key: SecretBytes32,
     /// Deterministic seed used by `substrate-adapters` to map shard index to rotating carriers.
@@ -61,20 +67,30 @@ impl ShardTarget {
         }
     }
 
-    /// Returns whether this target carries private Ed25519 signing material (TX only).
+    /// Returns whether this target carries private signing material (TX only).
     pub const fn can_sign(&self) -> bool {
         self.ephemeral_signing_seed.is_some()
     }
 
     /// Creates an opaque `EphemeralWriteAuth` handle for passing to a `SubstrateAdapter`.
     pub fn to_write_auth(&self) -> Result<EphemeralWriteAuth, CoreError> {
-        let seed = self
+        let ed_seed = self
             .ephemeral_signing_seed
             .as_ref()
             .ok_or(CoreError::InvalidParameters(
                 "cannot create write auth from a receive-only shard target",
             ))?;
-        Ok(EphemeralWriteAuth::from_seed(seed.clone()))
+        let bip_seed = self
+            .ephemeral_bip340_seed
+            .as_ref()
+            .ok_or(CoreError::InvalidParameters(
+                "cannot create write auth from a receive-only shard target",
+            ))?;
+        Ok(EphemeralWriteAuth::from_seeds(
+            ed_seed.clone(),
+            bip_seed.clone(),
+            self.ephemeral_schnorr_xonly_key,
+        ))
     }
 
     /// Signs `message` with this coordinate's one-time Ed25519 signing key.
@@ -406,6 +422,35 @@ impl CoordinateRxTracker {
         ))
     }
 
+    /// Derives ONLY the `ShardSealContext` for one `(epoch, seq, shard_index)` without computing
+    /// Ed25519 or secp256k1 elliptic-curve keys (fast path for candidate shard authentication).
+    pub fn seal_context_for_shard(
+        &self,
+        epoch: u32,
+        seq: u64,
+        shard_index: u8,
+    ) -> Option<ShardSealContext> {
+        if shard_index >= self.config.total_n() {
+            return None;
+        }
+        let state = self.find_epoch(epoch)?;
+        let epoch_be = epoch.to_be_bytes();
+        let seq_be = seq.to_be_bytes();
+        let idx_slice = [shard_index];
+        let ctx: [&[u8]; 3] = [&epoch_be, &seq_be, &idx_slice];
+        let ikm = state.coord_chain_key.as_bytes();
+        let coordinate =
+            ShardCoordinate::from_bytes(derive_public32(DOMAIN_COORD_DERIVE, ikm, &ctx));
+        let shard_aead_key = derive_key32(DOMAIN_SHARD_AEAD, ikm, &ctx);
+        Some(ShardSealContext {
+            coordinate,
+            ratchet_epoch: epoch,
+            msg_seq: seq,
+            shard_index,
+            shard_aead_key,
+        })
+    }
+
     /// Marks `(epoch, seq)` as delivered, rejecting replays and recording skipped holes.
     pub fn mark_delivered(&mut self, epoch: u32, seq: u64) -> Result<(), CoreError> {
         if let Some(state) = self.find_epoch_mut(epoch) {
@@ -460,6 +505,30 @@ impl fmt::Debug for CoordinateRxTracker {
     }
 }
 
+fn derive_bip340_ephemeral(ikm: &[u8], ctx: &[&[u8]; 3]) -> (SecretBytes32, [u8; 32]) {
+    for counter in 0u32..256 {
+        let ctr = counter.to_be_bytes();
+        let seed = derive_key32(DOMAIN_BIP340_SEED, ikm, &[ctx[0], ctx[1], ctx[2], &ctr]);
+        if let Ok(sk) = Bip340SigningKey::from_slice(seed.as_bytes()) {
+            let mut xonly = [0u8; 32];
+            xonly.copy_from_slice(&sk.verifying_key().to_bytes());
+            return (seed, xonly);
+        }
+    }
+    // Statistically unreachable (probability < 2^-32768); fallback to valid scalar 1.
+    let mut fallback = [0u8; 32];
+    fallback[31] = 1;
+    let seed = SecretBytes32::from_bytes(fallback);
+    let xonly = Bip340SigningKey::from_slice(&fallback)
+        .map(|sk| {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&sk.verifying_key().to_bytes());
+            out
+        })
+        .unwrap_or([0u8; 32]);
+    (seed, xonly)
+}
+
 fn derive_slot_targets(
     coord_chain_key: &SecretBytes32,
     epoch: u32,
@@ -482,6 +551,7 @@ fn derive_slot_targets(
             let verifying_key = SigningKey::from_bytes(signing_seed.as_bytes())
                 .verifying_key()
                 .to_bytes();
+            let (bip340_seed, bip340_xonly) = derive_bip340_ephemeral(ikm, &ctx);
             let shard_aead_key = derive_key32(DOMAIN_SHARD_AEAD, ikm, &ctx);
             let substrate_route_seed = derive_public32(DOMAIN_SUBSTRATE_SEED, ikm, &ctx);
 
@@ -491,7 +561,9 @@ fn derive_slot_targets(
                 shard_index,
                 coordinate,
                 ephemeral_verifying_key: verifying_key,
+                ephemeral_schnorr_xonly_key: bip340_xonly,
                 ephemeral_signing_seed: include_signing_seed.then_some(signing_seed),
+                ephemeral_bip340_seed: include_signing_seed.then_some(bip340_seed),
                 shard_aead_key,
                 substrate_route_seed,
             }

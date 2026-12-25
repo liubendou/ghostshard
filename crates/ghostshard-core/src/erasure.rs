@@ -2,7 +2,7 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CoreError;
 use crate::kdf;
@@ -113,7 +113,7 @@ pub fn shred_envelope(
 
     // 1. Apply one-time BLAKE3-XOF mask keyed by a fresh CSPRNG 32-byte secret `k_msg`.
     let k_msg = SecretBytes32::random()?;
-    let mut masked_envelope = apply_envelope_mask(envelope, &k_msg);
+    let masked_envelope = Zeroizing::new(apply_envelope_mask(envelope, &k_msg));
     let envelope_digest = kdf::hash32(&masked_envelope);
 
     // 2. Threshold-split `k_msg` via constant-time GF(256) Shamir (k, n).
@@ -122,7 +122,6 @@ pub fn shred_envelope(
     // 3. Reed-Solomon (k, n - k) encode the masked envelope into k data + (n - k) parity chunks.
     let (chunk_arrays, remainder) = masked_envelope.as_chunks::<RS_CHUNK_BYTES>();
     if !remainder.is_empty() || chunk_arrays.len() != k {
-        masked_envelope.zeroize();
         return Err(CoreError::CryptoFailure(
             "envelope chunk partition mismatch",
         ));
@@ -143,11 +142,10 @@ pub fn shred_envelope(
             &recovery_chunks[idx - k]
         };
         if chunk_slice.len() != RS_CHUNK_BYTES {
-            masked_envelope.zeroize();
             return Err(CoreError::CryptoFailure("unexpected rs chunk length"));
         }
 
-        let mut plain = [0u8; SHARD_PLAINTEXT_BYTES];
+        let mut plain = Zeroizing::new([0u8; SHARD_PLAINTEXT_BYTES]);
         plain[0] = PROTOCOL_VERSION;
         plain[1] = cfg.threshold_k();
         plain[2] = cfg.total_n();
@@ -168,24 +166,22 @@ pub fn shred_envelope(
             .encrypt(
                 &nonce,
                 Payload {
-                    msg: &plain,
+                    msg: plain.as_slice(),
                     aad: &aad,
                 },
             )
             .map_err(|_| CoreError::CryptoFailure("shard aead encryption failed"))?;
-        plain.zeroize();
+        drop(plain);
 
         let mut wire = Vec::with_capacity(SHARD_WIRE_BYTES);
         wire.extend_from_slice(&nonce_bytes);
         wire.extend_from_slice(&encrypted);
         if wire.len() != SHARD_WIRE_BYTES {
-            masked_envelope.zeroize();
             return Err(CoreError::CryptoFailure("sealed shard wire size mismatch"));
         }
         blobs.push(RawShardBlob::new(wire)?);
     }
 
-    masked_envelope.zeroize();
     Ok(blobs)
 }
 
@@ -458,11 +454,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(subsets_check(subset_count), 84);
-    }
-
-    fn subsets_check(v: usize) -> usize {
-        v
+        assert_eq!(subset_count, 84);
     }
 
     #[test]

@@ -5,11 +5,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use ghostshard_core::{
-    FetchedShard, GetShardRequest, MAX_RAW_SHARD_BYTES, PutReceipt, PutShardRequest, RawShardBlob,
-    SubstrateAdapter, SubstrateError, SubstrateId,
+    EphemeralWriteAuth, FetchedShard, GetShardRequest, MAX_RAW_SHARD_BYTES, PutReceipt,
+    PutShardRequest, RawShardBlob, SubstrateAdapter, SubstrateError, SubstrateId,
 };
-use k256::elliptic_curve::Generate;
-use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// NIP-78 parameterized replaceable event kind used for overwrite-immune blind shard drops.
@@ -24,6 +23,7 @@ pub const BLIND_RELAY_EVENT_KIND: u16 = 30078;
 
 const RENDEZVOUS_DOMAIN: &str = "ghostshard.v1.blind_relay.rank";
 const FIRST_HIT_SETTLE_GRACE: Duration = Duration::from_millis(300);
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 
 /// Configuration for [`BlindRelayPoolAdapter`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +128,8 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
 
         let coord_hex = hex::encode(req.coordinate.as_bytes());
         let content_b64 = BASE64_STANDARD.encode(req.blob.as_bytes());
-        let (event_id, event_frame) = build_signed_blind_event(&coord_hex, &content_b64)?;
+        let (event_id, event_frame) =
+            build_signed_blind_event(&coord_hex, &content_b64, &req.write_auth)?;
 
         let ranked = self.rank_relays(&req.substrate_route_seed);
         let fanout = self.config.fanout_per_shard.max(1).min(ranked.len());
@@ -165,6 +166,7 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
 
     async fn get_shard(&self, req: GetShardRequest) -> Result<Vec<FetchedShard>, SubstrateError> {
         let coord_hex = hex::encode(req.coordinate.as_bytes());
+        let author_hex = hex::encode(req.ephemeral_schnorr_xonly_key);
         let ranked = self.rank_relays(&req.substrate_route_seed);
         let fanout = self.config.fanout_per_shard.max(1).min(ranked.len());
         let primary = &ranked[..fanout];
@@ -174,6 +176,7 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
         let (mut all_blobs, mut any_reachable, mut last_err) = query_batch(
             primary,
             &coord_hex,
+            &author_hex,
             self.config.max_candidates,
             self.config.io_timeout,
             self.id(),
@@ -185,6 +188,7 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
             let (fb_blobs, fb_reachable, fb_err) = query_batch(
                 fallback,
                 &coord_hex,
+                &author_hex,
                 self.config.max_candidates,
                 self.config.io_timeout,
                 self.id(),
@@ -246,6 +250,7 @@ async fn publish_batch(
 async fn query_batch(
     urls: &[String],
     coord_hex: &str,
+    author_hex: &str,
     max_candidates: usize,
     io_timeout: Duration,
     substrate_id: SubstrateId,
@@ -254,9 +259,10 @@ async fn query_batch(
     for url in urls {
         let u = url.clone();
         let coord = coord_hex.to_string();
+        let author = author_hex.to_string();
         let sid = substrate_id.clone();
         join_set.spawn(async move {
-            query_relay_for_coord(&u, &coord, max_candidates, io_timeout, sid).await
+            query_relay_for_coord(&u, &coord, &author, max_candidates, io_timeout, sid).await
         });
     }
 
@@ -285,19 +291,21 @@ async fn query_batch(
     (all_blobs, any_reachable, last_err)
 }
 
-/// Builds a NIP-01/78 `["EVENT", ...]` JSON frame signed with a fresh disposable BIP-340 keypair.
+/// Builds a NIP-01/78 `["EVENT", ...]` JSON frame signed with the slot's deterministic one-time
+/// BIP-340 Schnorr key (zero static identity, and pins `authors` against `#d`-tag eclipsing).
 fn build_signed_blind_event(
     coord_hex: &str,
     content_b64: &str,
+    write_auth: &EphemeralWriteAuth,
 ) -> Result<(String, String), SubstrateError> {
-    let signing_key = SigningKey::generate();
-    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let xonly_bytes = write_auth.schnorr_xonly_key();
+    let pubkey_hex = hex::encode(xonly_bytes);
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let jitter = u64::from(signing_key.verifying_key().to_bytes()[0] % 30);
+    let jitter = u64::from(xonly_bytes[0] % 30);
     let created_at = now_secs.saturating_sub(jitter);
 
     let tags = json!([["d", coord_hex]]);
@@ -312,11 +320,13 @@ fn build_signed_blind_event(
     .map_err(|e| SubstrateError::ProtocolError(format!("json encode failed: {e}")))?;
 
     let id_digest = Sha256::digest(canonical.as_bytes());
-    let id_hex = hex::encode(id_digest);
-    let signature = signing_key
-        .sign_prehash(&id_digest)
+    let mut id_arr = [0u8; 32];
+    id_arr.copy_from_slice(&id_digest);
+    let id_hex = hex::encode(id_arr);
+    let sig_bytes = write_auth
+        .sign_bip340_prehash(&id_arr)
         .map_err(|_| SubstrateError::ProtocolError("bip340 schnorr signing failed".into()))?;
-    let sig_hex = hex::encode(signature.to_bytes());
+    let sig_hex = hex::encode(sig_bytes);
 
     let frame = serde_json::to_string(&json!([
         "EVENT",
@@ -335,9 +345,24 @@ fn build_signed_blind_event(
     Ok((id_hex, frame))
 }
 
+fn bounded_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_FRAME_BYTES))
+        .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+}
+
+fn is_safe_host_port(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && !s
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n' || b == b'@')
+}
+
 async fn connect_ws(
     url: &str,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, SubstrateError> {
+    let ws_cfg = bounded_ws_config();
     if let Some((proxy_host_port, target_host_port)) = resolve_http_connect_proxy(url) {
         let mut tcp = TcpStream::connect(&proxy_host_port).await.map_err(|e| {
             SubstrateError::TransportUnavailable(format!("proxy {proxy_host_port}: {e}"))
@@ -351,6 +376,7 @@ async fn connect_ws(
 
         let mut resp = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
+        let mut header_complete = false;
         while resp.len() < 4096 {
             let n = tcp.read(&mut byte).await.map_err(|e| {
                 SubstrateError::TransportUnavailable(format!("proxy CONNECT read: {e}"))
@@ -362,24 +388,35 @@ async fn connect_ws(
             }
             resp.push(byte[0]);
             if resp.ends_with(b"\r\n\r\n") {
+                header_complete = true;
                 break;
             }
         }
+        if !header_complete {
+            return Err(SubstrateError::TransportUnavailable(
+                "proxy CONNECT response header exceeded 4096 bytes".into(),
+            ));
+        }
         let header_str = String::from_utf8_lossy(&resp);
         let first_line = header_str.lines().next().unwrap_or_default();
-        if !first_line.contains(" 200") {
+        let mut status_parts = first_line.split_whitespace();
+        let http_ok = status_parts
+            .next()
+            .is_some_and(|v| v.starts_with("HTTP/1."));
+        let code_ok = status_parts.next() == Some("200");
+        if !(http_ok && code_ok) {
             return Err(SubstrateError::TransportUnavailable(format!(
                 "proxy CONNECT rejected {target_host_port}: {first_line}"
             )));
         }
 
-        let (ws, _) = tokio_tungstenite::client_async_tls(url, tcp)
+        let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_cfg), None)
             .await
             .map_err(|e| SubstrateError::TransportUnavailable(format!("{url} via proxy: {e}")))?;
         return Ok(ws);
     }
 
-    let (ws, _) = tokio_tungstenite::connect_async(url)
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(ws_cfg), false)
         .await
         .map_err(|e| SubstrateError::TransportUnavailable(format!("{url}: {e}")))?;
     Ok(ws)
@@ -394,6 +431,9 @@ fn resolve_http_connect_proxy(url: &str) -> Option<(String, String)> {
     };
 
     let authority = rest.split('/').next()?;
+    if !is_safe_host_port(authority) {
+        return None;
+    }
     let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
         if let Ok(parsed_port) = p.parse::<u16>() {
             (h, parsed_port)
@@ -417,14 +457,21 @@ fn resolve_http_connect_proxy(url: &str) -> Option<(String, String)> {
     if proxy_trimmed.is_empty() {
         return None;
     }
-    let proxy_addr = proxy_trimmed
+    let no_scheme = proxy_trimmed
         .strip_prefix("http://")
         .or_else(|| proxy_trimmed.strip_prefix("https://"))
-        .unwrap_or(proxy_trimmed)
-        .trim_end_matches('/')
+        .unwrap_or(proxy_trimmed);
+    let authority_part = no_scheme.split('/').next().unwrap_or_default();
+    let proxy_addr = authority_part
+        .rsplit_once('@')
+        .map_or(authority_part, |(_, host_port)| host_port)
         .to_string();
+    let target_host_port = format!("{host}:{port}");
+    if !is_safe_host_port(&proxy_addr) || !is_safe_host_port(&target_host_port) {
+        return None;
+    }
 
-    Some((proxy_addr, format!("{host}:{port}")))
+    Some((proxy_addr, target_host_port))
 }
 
 async fn publish_event_to_relay(
@@ -475,6 +522,7 @@ async fn publish_event_to_relay(
 async fn query_relay_for_coord(
     url: &str,
     coord_hex: &str,
+    author_hex: &str,
     max_candidates: usize,
     timeout: Duration,
     substrate_id: SubstrateId,
@@ -485,6 +533,7 @@ async fn query_relay_for_coord(
         sub_id,
         {
             "kinds": [BLIND_RELAY_EVENT_KIND],
+            "authors": [author_hex],
             "#d": [coord_hex],
             "limit": max_candidates
         }
@@ -507,6 +556,7 @@ async fn query_relay_for_coord(
 
     let mut results = Vec::new();
     let mut active_deadline = overall_deadline;
+    let mut read_error: Option<String> = None;
 
     loop {
         let next_msg = match tokio::time::timeout_at(active_deadline, rx.next()).await {
@@ -522,7 +572,10 @@ async fn query_relay_for_coord(
         let Some(msg_res) = next_msg else { break };
         let msg = match msg_res {
             Ok(m) => m,
-            Err(_) => break,
+            Err(e) => {
+                read_error = Some(e.to_string());
+                break;
+            }
         };
         let Message::Text(text) = msg else { continue };
         let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -562,5 +615,12 @@ async fn query_relay_for_coord(
     }
     let _ = tx.send(Message::Text(close_frame.into())).await;
     let _ = tx.close().await;
+    if results.is_empty()
+        && let Some(err) = read_error
+    {
+        return Err(SubstrateError::TransportUnavailable(format!(
+            "{url} recv: {err}"
+        )));
+    }
     Ok(results)
 }

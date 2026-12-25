@@ -144,16 +144,22 @@ async fn spawn_strict_nip01_relay() -> MockRelayHandle {
                                     .as_array()
                                     .map(|a| a.iter().filter_map(Value::as_u64).collect())
                                     .unwrap_or_default();
+                                let want_authors: Vec<String> = filter["authors"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                                    .unwrap_or_default();
 
                                 let matches: Vec<Value> = {
                                     let guard = store.read().unwrap();
                                     guard
-                                        .values()
-                                        .filter(|e| {
+                                        .iter()
+                                        .filter(|((pubkey, _, _), e)| {
                                             (want_kinds.is_empty() || want_kinds.contains(&e.kind))
                                                 && (want_d.is_empty() || want_d.contains(&e.d_tag))
+                                                && (want_authors.is_empty()
+                                                    || want_authors.contains(pubkey))
                                         })
-                                        .map(|e| e.raw.clone())
+                                        .map(|(_, e)| e.raw.clone())
                                         .collect()
                                 };
                                 for ev in matches {

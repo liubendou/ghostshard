@@ -148,7 +148,15 @@ impl LanGossipAdapter {
         let bg_notify = Arc::clone(&notify);
         let listener_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 1_500];
-            while let Ok((len, _src)) = bg_sock.recv_from(&mut buf).await {
+            let mut query_cooldown: HashMap<ShardCoordinate, Instant> = HashMap::new();
+            loop {
+                let (len, src) = match bg_sock.recv_from(&mut buf).await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
                 if len < 33 {
                     continue;
                 }
@@ -168,10 +176,28 @@ impl LanGossipAdapter {
                         bg_notify.notify_waiters();
                     }
                 } else if kind == PKT_SHARD_QUERY {
+                    let now = Instant::now();
+                    if query_cooldown
+                        .get(&coord)
+                        .is_some_and(|last| now.duration_since(*last) < Duration::from_millis(200))
+                    {
+                        continue;
+                    }
+                    if query_cooldown.len() >= 256 {
+                        query_cooldown
+                            .retain(|_, t| now.duration_since(*t) < Duration::from_millis(200));
+                    }
+                    query_cooldown.insert(coord, now);
+
                     let blobs = bg_cache.read().map(|g| g.get(&coord)).unwrap_or_default();
-                    for blob in blobs {
+                    let dest = if src.ip().is_loopback() {
+                        group_addr
+                    } else {
+                        src
+                    };
+                    for blob in blobs.into_iter().take(2) {
                         if let Some(pkt) = encode_drop_packet(&coord, &blob) {
-                            let _ = bg_sock.send_to(&pkt, group_addr).await;
+                            let _ = bg_sock.send_to(&pkt, dest).await;
                         }
                     }
                 }
@@ -265,12 +291,22 @@ impl SubstrateAdapter for LanGossipAdapter {
                 .collect());
         }
 
-        // 2. Broadcast SHARD_QUERY to LAN peers and wait up to `get_timeout`.
-        let query_pkt = encode_query_packet(&req.coordinate);
-        let _ = self.socket.send_to(&query_pkt, self.group_addr).await;
-
+        // 2. Register and enable wakeup BEFORE sending SHARD_QUERY / re-checking cache to eliminate
+        //    lost-wakeup races when a LAN peer responds faster than task yield.
         let deadline = tokio::time::Instant::now() + self.get_timeout;
+        let query_pkt = encode_query_packet(&req.coordinate);
+        let mut queried = false;
+
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !queried {
+                let _ = self.socket.send_to(&query_pkt, self.group_addr).await;
+                queried = true;
+            }
+
             let found = self
                 .cache
                 .read()
@@ -292,10 +328,7 @@ impl SubstrateAdapter for LanGossipAdapter {
                     })
                     .collect());
             }
-            if tokio::time::timeout_at(deadline, self.notify.notified())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 break;
             }
         }

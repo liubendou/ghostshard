@@ -191,7 +191,76 @@ async fn workbench_security_headers_fault_survival_and_threshold_proof_e2e() {
     assert_eq!(p3["verified_count"], 3);
     assert_eq!(p3["recovered_text"], xss_payload);
 
-    // 7. Reject invalid input (empty text or out-of-range drop_rate).
+    // 6b. Prove 4 intact shards ([0, 4, 6, 8]) marks ALL 4 verified with ZERO false tamper alerts!
+    let prove_4 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/prove-threshold")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "shard_indices": [0, 4, 6, 8]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prove_4.status(), StatusCode::OK);
+    let p4 = read_json(prove_4).await;
+    assert_eq!(p4["reconstructed"], true);
+    assert_eq!(p4["verified_count"], 4);
+    assert_eq!(p4["rejected_count"], 0);
+
+    // 7. DNS rebinding & cross-site CSRF guards block hostile Host / Sec-Fetch-Site / non-JSON POST.
+    let rebind_req = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/state")
+                .header("host", "evil.attacker.example:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebind_req.status(), StatusCode::FORBIDDEN);
+
+    let csrf_sfs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/reset")
+                .header("host", "127.0.0.1:8787")
+                .header("sec-fetch-site", "cross-site")
+                .header("content-type", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_sfs.status(), StatusCode::FORBIDDEN);
+
+    let csrf_form = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/reset")
+                .header("host", "127.0.0.1:8787")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_form.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // 8. Reject invalid input (empty text).
     let bad_req = app
         .oneshot(
             Request::builder()

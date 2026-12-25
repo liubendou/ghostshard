@@ -102,8 +102,8 @@ enum Commands {
         #[arg(long, default_value_t = 0.30)]
         poison: f64,
         /// Simulate total outage of one carrier (`a` or `b`) in `--mode sim`.
-        #[arg(long)]
-        kill_carrier: Option<String>,
+        #[arg(long, value_enum)]
+        kill_carrier: Option<KillCarrier>,
         /// Threshold `k`.
         #[arg(long, default_value_t = DEFAULT_THRESHOLD_K)]
         k: u8,
@@ -204,6 +204,12 @@ enum BenchMode {
     Live,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum KillCarrier {
+    A,
+    B,
+}
+
 #[derive(Serialize, Deserialize)]
 struct RetentionReceipt {
     dropped_unix_secs: u64,
@@ -220,6 +226,8 @@ struct RetentionShardRecord {
     substrate_id: String,
     coordinate_hex: String,
     ephemeral_vk_hex: String,
+    #[serde(default)]
+    ephemeral_schnorr_xonly_hex: String,
     route_seed_hex: String,
     expected_blob_blake3_hex: String,
 }
@@ -246,6 +254,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 n,
                 passphrase,
             } => {
+                warn_if_empty_passphrase(&passphrase, json_mode);
                 let cfg = ThresholdConfig::new(k, n).map_err(|e| e.to_string())?;
                 let (session, invite) = Session::new_initiator(cfg).map_err(|e| e.to_string())?;
                 let invite_str = storage::encode_invite(&invite)?;
@@ -278,6 +287,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 n,
                 passphrase,
             } => {
+                warn_if_empty_passphrase(&passphrase, json_mode);
                 let cfg = ThresholdConfig::new(k, n).map_err(|e| e.to_string())?;
                 let decoded = storage::decode_invite(&invite)?;
                 let session = Session::from_invite(&decoded, cfg).map_err(|e| e.to_string())?;
@@ -517,15 +527,14 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Retention { action } => match action {
             RetentionAction::Drop { out, mode, relays } => {
                 let cfg = ThresholdConfig::default();
-                let (mut alice, invite) = Session::new_initiator(cfg).map_err(|e| e.to_string())?;
-                let bob = Session::from_invite(&invite, cfg).map_err(|e| e.to_string())?;
+                let (mut alice, _invite) =
+                    Session::new_initiator(cfg).map_err(|e| e.to_string())?;
                 let relay_list = resolve_relays(relays.clone());
                 let router = build_router(mode, Some(relay_list.clone())).await?;
 
                 let outbound = alice
                     .seal_message(b"ghostshard-overnight-retention-probe", unix_now())
                     .map_err(|e| e.to_string())?;
-                let probes = bob.probe_requests();
                 let mut records = Vec::new();
                 let mut stored_count = 0usize;
 
@@ -537,6 +546,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     ));
                     let coord_hex = hex::encode(shard.put_request.coordinate.as_bytes());
                     let vk_hex = hex::encode(shard.put_request.write_auth.verifying_key());
+                    let xonly_hex = hex::encode(shard.put_request.write_auth.schnorr_xonly_key());
                     let route_hex = hex::encode(shard.put_request.substrate_route_seed);
                     if adapter.put_shard(shard.put_request).await.is_ok() {
                         stored_count += 1;
@@ -545,12 +555,12 @@ async fn run(cli: Cli) -> Result<(), String> {
                             substrate_id: adapter.id().as_str().to_string(),
                             coordinate_hex: coord_hex,
                             ephemeral_vk_hex: vk_hex,
+                            ephemeral_schnorr_xonly_hex: xonly_hex,
                             route_seed_hex: route_hex,
                             expected_blob_blake3_hex: blob_hash,
                         });
                     }
                 }
-                let _ = probes;
                 let receipt = RetentionReceipt {
                     dropped_unix_secs: unix_now(),
                     mode: format!("{mode:?}"),
@@ -595,6 +605,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 })
                 .map_err(|e| e.to_string())?;
                 let dht_adapter = MainlineDhtAdapter::new(MainlineDhtConfig::default()).ok();
+                if let Some(ref dht) = dht_adapter
+                    && receipt
+                        .shards
+                        .iter()
+                        .any(|r| r.substrate_id != "blind-relay-pool")
+                {
+                    let _ = dht.wait_bootstrapped(Duration::from_secs(4)).await;
+                }
 
                 let mut survived = 0usize;
                 for rec in &receipt.shards {
@@ -606,6 +624,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                         .map_err(|e| e.to_string())?
                         .try_into()
                         .map_err(|_| "invalid vk hex".to_string())?;
+                    let xonly_arr: [u8; 32] = if rec.ephemeral_schnorr_xonly_hex.is_empty() {
+                        [0u8; 32]
+                    } else {
+                        hex::decode(&rec.ephemeral_schnorr_xonly_hex)
+                            .map_err(|e| e.to_string())?
+                            .try_into()
+                            .map_err(|_| "invalid schnorr xonly hex".to_string())?
+                    };
                     let route_arr: [u8; 32] = hex::decode(&rec.route_seed_hex)
                         .map_err(|e| e.to_string())?
                         .try_into()
@@ -614,6 +640,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     let req = GetShardRequest {
                         coordinate: ShardCoordinate::from_bytes(coord_arr),
                         ephemeral_verifying_key: vk_arr,
+                        ephemeral_schnorr_xonly_key: xonly_arr,
                         ratchet_epoch: 0,
                         msg_seq: 0,
                         shard_index: rec.shard_index,
@@ -674,7 +701,7 @@ async fn run_bench(
     mode: BenchMode,
     drop: f64,
     poison: f64,
-    kill_carrier: Option<String>,
+    kill_carrier: Option<KillCarrier>,
     k: u8,
     n: u8,
     relays: Option<Vec<String>>,
@@ -686,8 +713,8 @@ async fn run_bench(
 
     let (alice_router, bob_router) = match mode {
         BenchMode::Sim => {
-            let kill_a = kill_carrier.as_deref() == Some("a");
-            let kill_b = kill_carrier.as_deref() == Some("b");
+            let kill_a = kill_carrier == Some(KillCarrier::A);
+            let kill_b = kill_carrier == Some(KillCarrier::B);
             let sim_a = Arc::new(MemoryFaultySubstrate::new(
                 SubstrateId::from_static("sim-bt-dht"),
                 FaultProfile {
@@ -908,6 +935,14 @@ async fn build_router(
     };
 
     ShardRouter::new(substrates, RouterConfig::default()).map_err(|e| e.to_string())
+}
+
+fn warn_if_empty_passphrase(passphrase: &str, json_mode: bool) {
+    if passphrase.is_empty() && !json_mode {
+        eprintln!(
+            "warning: using empty passphrase for state file encryption; set --passphrase or GHOSTSHARD_PASSPHRASE for stronger at-rest protection"
+        );
+    }
 }
 
 fn unix_now() -> u64 {

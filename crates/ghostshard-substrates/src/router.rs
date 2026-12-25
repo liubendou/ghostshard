@@ -408,16 +408,112 @@ impl ShardRouter {
             self.probe_single_slot(session, primary, &mut report).await;
         }
 
-        // Stage 2: If Stage 1 didn't deliver a message, probe remaining lookahead & straggler slots.
+        // Stage 2: If Stage 1 didn't deliver a message, probe remaining lookahead & straggler slots
+        // in bounded concurrent batches of 4, stopping immediately once any message reconstructs.
         if report.delivered_messages.is_empty() {
-            for slot in iter {
-                report.probed_slots += 1;
-                self.probe_single_slot(session, slot, &mut report).await;
+            const STAGE2_BATCH_SLOTS: usize = 4;
+            let remaining: Vec<ProbeSlot> = iter.collect();
+            for chunk in remaining.chunks(STAGE2_BATCH_SLOTS) {
+                report.probed_slots += chunk.len();
+                self.probe_slot_batch(session, chunk, &mut report).await;
+                if !report.delivered_messages.is_empty() {
+                    break;
+                }
             }
         }
 
         report.latency_ms = wall_start.elapsed().as_millis() as u64;
         Ok(report)
+    }
+
+    async fn probe_slot_batch(
+        &self,
+        session: &mut Session,
+        slots: &[ProbeSlot],
+        report: &mut PollReport,
+    ) {
+        let total_n = session.config().total_n();
+        let mut join_set: JoinSet<GetTaskResult> = JoinSet::new();
+
+        for slot in slots {
+            for req in &slot.requests {
+                let carrier_idx = self.substrate_index_for(req.shard_index, total_n);
+                let adapter = Arc::clone(&self.substrates[carrier_idx]);
+                let substrate_id = adapter.id();
+                let epoch = req.ratchet_epoch;
+                let seq = req.msg_seq;
+                let shard_index = req.shard_index;
+                let get_timeout = self.config.get_timeout;
+                let req_owned = req.clone();
+
+                join_set.spawn(async move {
+                    let t0 = Instant::now();
+                    let outcome =
+                        match tokio::time::timeout(get_timeout, adapter.get_shard(req_owned)).await
+                        {
+                            Ok(res) => res,
+                            Err(_) => Err(SubstrateError::Timeout),
+                        };
+                    GetTaskResult {
+                        epoch,
+                        seq,
+                        shard_index,
+                        substrate_id,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        outcome,
+                    }
+                });
+            }
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let Ok(task_res) = joined else {
+                continue;
+            };
+            if let Ok(candidates) = task_res.outcome {
+                let candidates_returned = candidates.len();
+                let mut accepted_any = false;
+                let mut delivered_now = false;
+
+                for fetched in candidates {
+                    report.fetched_candidates += 1;
+                    match session.ingest_candidate_shard(
+                        task_res.epoch,
+                        task_res.seq,
+                        task_res.shard_index,
+                        &fetched.blob,
+                    ) {
+                        Ok(Some(msg)) => {
+                            accepted_any = true;
+                            delivered_now = true;
+                            report.delivered_messages.push(msg);
+                            break;
+                        }
+                        Ok(None) => {
+                            accepted_any = true;
+                        }
+                        Err(_) => {
+                            report.rejected_candidates += 1;
+                        }
+                    }
+                }
+
+                report.shard_fetches.push(ShardFetchOutcome {
+                    epoch: task_res.epoch,
+                    seq: task_res.seq,
+                    shard_index: task_res.shard_index,
+                    substrate_id: task_res.substrate_id,
+                    candidates_returned,
+                    accepted: accepted_any,
+                    latency_ms: task_res.latency_ms,
+                });
+
+                if delivered_now {
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        }
     }
 
     async fn probe_single_slot(

@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::erasure::{self, ShardSealContext, VerifiedShard};
 use crate::error::CoreError;
@@ -15,16 +16,19 @@ use crate::hopping::{
 use crate::ratchet::{HybridRatchet, HybridRatchetSnapshot, PairingInvite};
 use crate::substrate::{GetShardRequest, PutShardRequest};
 use crate::types::{
-    PROTOCOL_VERSION, PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, SecretBytes32,
-    ShardRejectReason, ThresholdConfig,
+    PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, SecretBytes32, ShardRejectReason,
+    ThresholdConfig,
 };
 
 const MAX_PARTIAL_BUFFERS: usize = 48;
 const MAX_BUFFERED_EVENTS: usize = 1024;
-const STATE_MAGIC: &[u8; 8] = b"GSSTATE1";
-const STATE_KDF_DOMAIN: &str = "ghostshard.v1.state_at_rest";
-const STATE_KDF_ROUNDS: u32 = 65_536;
-const STATE_HEADER_BYTES: usize = 8 + 1 + 4 + 32 + 24; // magic + ver + rounds + salt + nonce = 69B
+const STATE_MAGIC: &[u8; 8] = b"GSSTATE2";
+const STATE_FORMAT_VERSION: u8 = 2;
+/// OWASP 2025 minimum memory-hard Argon2id parameters: 19 MiB RAM, 2 iterations, 1 lane.
+const STATE_ARGON2_M_KIB: u32 = 19 * 1024;
+const STATE_ARGON2_T_COST: u32 = 2;
+const STATE_ARGON2_P_COST: u32 = 1;
+const STATE_HEADER_BYTES: usize = 8 + 1 + 4 + 4 + 4 + 32 + 24; // magic + ver + m + t + p + salt + nonce = 77B
 
 /// Sanitized, secret-free status snapshot of a [`Session`] safe for CLI inspection and UI display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +118,7 @@ pub struct Session {
     tx_coords: CoordinateTxChain,
     rx_coords: CoordinateRxTracker,
     partial_buffers: BTreeMap<(u32, u64), Vec<VerifiedShard>>,
-    events: Vec<ProtocolEvent>,
+    events: VecDeque<ProtocolEvent>,
 }
 
 impl Session {
@@ -122,9 +126,9 @@ impl Session {
     pub fn new_initiator(config: ThresholdConfig) -> Result<(Self, PairingInvite), CoreError> {
         let (ratchet, invite) = HybridRatchet::new_initiator(config)?;
         let tx_coords =
-            CoordinateTxChain::from_root(ratchet.root_secret(), PeerRole::Initiator, config);
+            CoordinateTxChain::from_root(&invite.root_secret, PeerRole::Initiator, config);
         let rx_coords = CoordinateRxTracker::from_root(
-            ratchet.root_secret(),
+            &invite.root_secret,
             PeerRole::Initiator,
             config,
             DEFAULT_LOOKAHEAD_WINDOW,
@@ -136,7 +140,7 @@ impl Session {
                 tx_coords,
                 rx_coords,
                 partial_buffers: BTreeMap::new(),
-                events: Vec::new(),
+                events: VecDeque::new(),
             },
             invite,
         ))
@@ -146,9 +150,9 @@ impl Session {
     pub fn from_invite(invite: &PairingInvite, config: ThresholdConfig) -> Result<Self, CoreError> {
         let ratchet = HybridRatchet::from_invite(invite, config)?;
         let tx_coords =
-            CoordinateTxChain::from_root(ratchet.root_secret(), PeerRole::Responder, config);
+            CoordinateTxChain::from_root(&invite.root_secret, PeerRole::Responder, config);
         let rx_coords = CoordinateRxTracker::from_root(
-            ratchet.root_secret(),
+            &invite.root_secret,
             PeerRole::Responder,
             config,
             DEFAULT_LOOKAHEAD_WINDOW,
@@ -159,7 +163,26 @@ impl Session {
             tx_coords,
             rx_coords,
             partial_buffers: BTreeMap::new(),
-            events: Vec::new(),
+            events: VecDeque::new(),
+        })
+    }
+
+    /// Produces an exact in-memory clone of the cryptographic session state without running
+    /// Argon2id passphrase stretching (useful for isolated read-only verification sandboxes).
+    pub fn clone_in_memory(&self) -> Result<Self, CoreError> {
+        let ratchet_snap = self.ratchet.export_snapshot();
+        let ratchet = HybridRatchet::from_snapshot(&ratchet_snap, self.config)?;
+        let tx_coords =
+            CoordinateTxChain::from_snapshot(self.tx_coords.export_snapshot(), self.config);
+        let rx_coords =
+            CoordinateRxTracker::from_snapshot(self.rx_coords.export_snapshot(), self.config);
+        Ok(Self {
+            config: self.config,
+            ratchet,
+            tx_coords,
+            rx_coords,
+            partial_buffers: BTreeMap::new(),
+            events: VecDeque::new(),
         })
     }
 
@@ -257,6 +280,7 @@ impl Session {
                 .map(|t| GetShardRequest {
                     coordinate: t.coordinate,
                     ephemeral_verifying_key: t.ephemeral_verifying_key,
+                    ephemeral_schnorr_xonly_key: t.ephemeral_schnorr_xonly_key,
                     ratchet_epoch: t.ratchet_epoch,
                     msg_seq: t.msg_seq,
                     shard_index: t.shard_index,
@@ -294,16 +318,10 @@ impl Session {
             return Err(CoreError::ReplayDetected { epoch, seq });
         }
 
-        let Some(targets) = self.rx_coords.targets_for_slot(epoch, seq) else {
-            self.push_event(ProtocolEvent::ShardRejected {
-                epoch,
-                seq,
-                shard_index,
-                reason: ShardRejectReason::MetadataMismatch,
-            });
-            return Err(CoreError::AuthenticationFailed);
-        };
-        let Some(target) = targets.get(usize::from(shard_index)) else {
+        let Some(seal_ctx) = self
+            .rx_coords
+            .seal_context_for_shard(epoch, seq, shard_index)
+        else {
             self.push_event(ProtocolEvent::ShardRejected {
                 epoch,
                 seq,
@@ -323,7 +341,6 @@ impl Session {
             return Err(CoreError::AuthenticationFailed);
         }
 
-        let seal_ctx = target.to_seal_context();
         let verified = match erasure::unseal_shard(&seal_ctx, candidate) {
             Ok(v) => v,
             Err(_) => {
@@ -347,7 +364,7 @@ impl Session {
             return Err(CoreError::AuthenticationFailed);
         }
 
-        let coord_label = target.coordinate.short_label();
+        let coord_label = seal_ctx.coordinate.short_label();
         self.push_event(ProtocolEvent::ShardVerified {
             epoch,
             seq,
@@ -426,7 +443,7 @@ impl Session {
 
     /// Drains accumulated secret-free telemetry events for `probe-cli` / `live-visualizer`.
     pub fn drain_events(&mut self) -> Vec<ProtocolEvent> {
-        std::mem::take(&mut self.events)
+        self.events.drain(..).collect()
     }
 
     /// Returns a sanitized, secret-free summary of the current session state.
@@ -446,9 +463,9 @@ impl Session {
 
     /// Exports the full session ratchet & coordinate state encrypted at rest with `passphrase`.
     ///
-    /// Uses 65,536-round BLAKE3 key stretching over a fresh 32-byte CSPRNG salt and
-    /// `XChaCha20-Poly1305` authenticated encryption so state files can safely persist across
-    /// process restarts and 24h+ overnight offline windows.
+    /// Uses memory-hard Argon2id (19 MiB RAM, 2 iterations, 1 lane) over a fresh 32-byte CSPRNG
+    /// salt and `XChaCha20-Poly1305` authenticated encryption so state files resist offline
+    /// GPU brute-forcing across 24h+ overnight persistence.
     pub fn export_sealed_state(&self, passphrase: &[u8]) -> Result<Vec<u8>, CoreError> {
         let snapshot = SessionSnapshot {
             config: self.config,
@@ -456,8 +473,10 @@ impl Session {
             tx_coords: self.tx_coords.export_snapshot(),
             rx_coords: self.rx_coords.export_snapshot(),
         };
-        let mut plaintext = serde_json::to_vec(&snapshot)
-            .map_err(|_| CoreError::CryptoFailure("session snapshot serialization failed"))?;
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&snapshot)
+                .map_err(|_| CoreError::CryptoFailure("session snapshot serialization failed"))?,
+        );
 
         let mut salt = [0u8; 32];
         let mut nonce_bytes = [0u8; 24];
@@ -466,11 +485,19 @@ impl Session {
         getrandom::fill(&mut nonce_bytes)
             .map_err(|_| CoreError::CryptoFailure("os csprng unavailable for state nonce"))?;
 
-        let key = derive_state_key(passphrase, &salt, STATE_KDF_ROUNDS);
+        let key = derive_state_key_argon2id(
+            passphrase,
+            &salt,
+            STATE_ARGON2_M_KIB,
+            STATE_ARGON2_T_COST,
+            STATE_ARGON2_P_COST,
+        )?;
         let mut header = Vec::with_capacity(STATE_HEADER_BYTES);
         header.extend_from_slice(STATE_MAGIC);
-        header.push(PROTOCOL_VERSION);
-        header.extend_from_slice(&STATE_KDF_ROUNDS.to_be_bytes());
+        header.push(STATE_FORMAT_VERSION);
+        header.extend_from_slice(&STATE_ARGON2_M_KIB.to_be_bytes());
+        header.extend_from_slice(&STATE_ARGON2_T_COST.to_be_bytes());
+        header.extend_from_slice(&STATE_ARGON2_P_COST.to_be_bytes());
         header.extend_from_slice(&salt);
         header.extend_from_slice(&nonce_bytes);
 
@@ -479,15 +506,12 @@ impl Session {
             .encrypt(
                 &XNonce::from(nonce_bytes),
                 Payload {
-                    msg: &plaintext,
+                    msg: plaintext.as_slice(),
                     aad: &header,
                 },
             )
-            .map_err(|_| {
-                plaintext.zeroize();
-                CoreError::CryptoFailure("state seal encryption failed")
-            })?;
-        plaintext.zeroize();
+            .map_err(|_| CoreError::CryptoFailure("state seal encryption failed"))?;
+        drop(plaintext);
 
         let mut out = Vec::with_capacity(header.len() + ciphertext.len());
         out.extend_from_slice(&header);
@@ -501,37 +525,43 @@ impl Session {
             return Err(CoreError::AuthenticationFailed);
         }
         let (header, ciphertext) = sealed.split_at(STATE_HEADER_BYTES);
-        if &header[0..8] != STATE_MAGIC || header[8] != PROTOCOL_VERSION {
+        if &header[0..8] != STATE_MAGIC || header[8] != STATE_FORMAT_VERSION {
             return Err(CoreError::AuthenticationFailed);
         }
-        let rounds = u32::from_be_bytes([header[9], header[10], header[11], header[12]]);
-        if rounds == 0 || rounds > 2_000_000 {
+        let m_kib = u32::from_be_bytes([header[9], header[10], header[11], header[12]]);
+        let t_cost = u32::from_be_bytes([header[13], header[14], header[15], header[16]]);
+        let p_cost = u32::from_be_bytes([header[17], header[18], header[19], header[20]]);
+        // Enforce strict resource ceilings against untrusted state file OOM/CPU DoS.
+        if !(4_096..=262_144).contains(&m_kib)
+            || !(1..=16).contains(&t_cost)
+            || !(1..=8).contains(&p_cost)
+        {
             return Err(CoreError::AuthenticationFailed);
         }
         let mut salt = [0u8; 32];
-        salt.copy_from_slice(&header[13..45]);
+        salt.copy_from_slice(&header[21..53]);
         let mut nonce_bytes = [0u8; 24];
-        nonce_bytes.copy_from_slice(&header[45..69]);
+        nonce_bytes.copy_from_slice(&header[53..77]);
 
-        let key = derive_state_key(passphrase, &salt, rounds);
+        let key = derive_state_key_argon2id(passphrase, &salt, m_kib, t_cost, p_cost)?;
         let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
-        let mut plaintext = cipher
-            .decrypt(
-                &XNonce::from(nonce_bytes),
-                Payload {
-                    msg: ciphertext,
-                    aad: header,
-                },
-            )
-            .map_err(|_| CoreError::AuthenticationFailed)?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &XNonce::from(nonce_bytes),
+                    Payload {
+                        msg: ciphertext,
+                        aad: header,
+                    },
+                )
+                .map_err(|_| CoreError::AuthenticationFailed)?,
+        );
 
-        let snapshot: SessionSnapshot = serde_json::from_slice(&plaintext).map_err(|_| {
-            plaintext.zeroize();
-            CoreError::AuthenticationFailed
-        })?;
-        plaintext.zeroize();
+        let snapshot: SessionSnapshot =
+            serde_json::from_slice(&plaintext).map_err(|_| CoreError::AuthenticationFailed)?;
+        drop(plaintext);
 
-        let ratchet = HybridRatchet::from_snapshot(snapshot.ratchet, snapshot.config)?;
+        let ratchet = HybridRatchet::from_snapshot(&snapshot.ratchet, snapshot.config)?;
         let tx_coords = CoordinateTxChain::from_snapshot(snapshot.tx_coords, snapshot.config);
         let rx_coords = CoordinateRxTracker::from_snapshot(snapshot.rx_coords, snapshot.config);
         Ok(Self {
@@ -540,15 +570,15 @@ impl Session {
             tx_coords,
             rx_coords,
             partial_buffers: BTreeMap::new(),
-            events: Vec::new(),
+            events: VecDeque::new(),
         })
     }
 
     fn push_event(&mut self, event: ProtocolEvent) {
         if self.events.len() >= MAX_BUFFERED_EVENTS {
-            self.events.remove(0);
+            let _ = self.events.pop_front();
         }
-        self.events.push(event);
+        self.events.push_back(event);
     }
 }
 
@@ -564,21 +594,21 @@ impl fmt::Debug for Session {
     }
 }
 
-fn derive_state_key(passphrase: &[u8], salt: &[u8; 32], rounds: u32) -> SecretBytes32 {
-    let mut hasher = blake3::Hasher::new_derive_key(STATE_KDF_DOMAIN);
-    hasher.update(salt);
-    hasher.update(&(passphrase.len() as u64).to_be_bytes());
-    hasher.update(passphrase);
-    let mut state = *hasher.finalize().as_bytes();
-    for round in 0..rounds {
-        let mut step = blake3::Hasher::new_keyed(&state);
-        step.update(salt);
-        step.update(&round.to_be_bytes());
-        state = *step.finalize().as_bytes();
-    }
-    let key = SecretBytes32::from_bytes(state);
-    state.zeroize();
-    key
+fn derive_state_key_argon2id(
+    passphrase: &[u8],
+    salt: &[u8; 32],
+    m_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<SecretBytes32, CoreError> {
+    let params = Params::new(m_kib, t_cost, p_cost, Some(32))
+        .map_err(|_| CoreError::CryptoFailure("invalid argon2id parameters"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase, salt, out.as_mut())
+        .map_err(|_| CoreError::CryptoFailure("argon2id key derivation failed"))?;
+    Ok(SecretBytes32::from_bytes(*out))
 }
 
 fn select_winning_indices(shards: &[VerifiedShard], k: usize) -> Vec<u8> {

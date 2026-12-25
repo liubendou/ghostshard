@@ -8,7 +8,7 @@ use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CoreError;
 use crate::hopping::{MAX_HISTORY_EPOCHS, MAX_SKIPPED_SLOTS};
@@ -216,9 +216,14 @@ pub(crate) struct PeerReceiverSnapshot {
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct PendingUpgradeSnapshot {
     target_epoch: u32,
+    peer_ek_id: u32,
+    eph_x25519_pk: [u8; 32],
+    mlkem_ct: Vec<u8>,
     mix_secret: [u8; 32],
     #[serde(default)]
     stale_ack_strikes: u8,
+    #[serde(default)]
+    need_retransmit: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -229,7 +234,7 @@ pub(crate) struct ContentTxSnapshot {
     next_seq: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct ContentRxEpochSnapshot {
     epoch: u32,
     next_epoch_seed: [u8; 32],
@@ -238,19 +243,23 @@ pub(crate) struct ContentRxEpochSnapshot {
     skipped_keys: Vec<(u64, [u8; 32])>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct HybridRatchetSnapshot {
+    #[zeroize(skip)]
     role: PeerRole,
-    root_secret: [u8; 32],
     tx: ContentTxSnapshot,
     rx_active: ContentRxEpochSnapshot,
     rx_history: Vec<ContentRxEpochSnapshot>,
     my_receiver: ReceiverSlotSnapshot,
     prev_receiver: Option<ReceiverSlotSnapshot>,
+    #[zeroize(skip)]
     peer_receiver: Option<PeerReceiverSnapshot>,
+    #[zeroize(skip)]
     last_kem_peer_ek_id: Option<u32>,
     pending_tx_upgrade: Option<PendingUpgradeSnapshot>,
+    #[zeroize(skip)]
     need_advertise_ek: bool,
+    #[zeroize(skip)]
     last_sent_was_kem: bool,
 }
 
@@ -260,10 +269,15 @@ struct PeerReceiverKey {
     mlkem_ek: EncapsulationKey<MlKem768>,
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct PendingTxUpgrade {
     target_epoch: u32,
+    peer_ek_id: u32,
+    eph_x25519_pk: [u8; 32],
+    mlkem_ct: Vec<u8>,
     mix_secret: SecretBytes32,
     stale_ack_strikes: u8,
+    need_retransmit: bool,
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -383,7 +397,6 @@ impl ContentRxEpoch {
 pub struct HybridRatchet {
     role: PeerRole,
     config: ThresholdConfig,
-    root_secret: SecretBytes32,
     tx: ContentTxChain,
     rx_active: ContentRxEpoch,
     rx_history: VecDeque<ContentRxEpoch>,
@@ -409,11 +422,12 @@ impl HybridRatchet {
         let ratchet = Self::init_internal(
             PeerRole::Initiator,
             config,
-            root_secret,
+            &root_secret,
             my_receiver,
             None,
             false,
         );
+        drop(root_secret);
         Ok((ratchet, invite))
     }
 
@@ -429,7 +443,7 @@ impl HybridRatchet {
         Ok(Self::init_internal(
             PeerRole::Responder,
             config,
-            invite.root_secret.clone(),
+            &invite.root_secret,
             my_receiver,
             Some(peer_receiver),
             true,
@@ -439,12 +453,12 @@ impl HybridRatchet {
     fn init_internal(
         role: PeerRole,
         config: ThresholdConfig,
-        root_secret: SecretBytes32,
+        root_secret: &SecretBytes32,
         my_receiver: ReceiverKeySlot,
         peer_receiver: Option<PeerReceiverKey>,
         need_advertise_ek: bool,
     ) -> Self {
-        let tx = ContentTxChain::from_root(&root_secret, role);
+        let tx = ContentTxChain::from_root(root_secret, role);
         let rx_domain = match role.opposite() {
             PeerRole::Initiator => DOMAIN_INIT_I2R_CONTENT,
             PeerRole::Responder => DOMAIN_INIT_R2I_CONTENT,
@@ -453,7 +467,6 @@ impl HybridRatchet {
         Self {
             role,
             config,
-            root_secret,
             tx,
             rx_active: ContentRxEpoch::from_epoch_root(0, &rx_root),
             rx_history: VecDeque::with_capacity(MAX_HISTORY_EPOCHS),
@@ -470,11 +483,6 @@ impl HybridRatchet {
     /// Returns this peer's assigned pairing role.
     pub const fn role(&self) -> PeerRole {
         self.role
-    }
-
-    /// Returns the shared pairing root secret needed to bootstrap coordinate hopping chains.
-    pub const fn root_secret(&self) -> &SecretBytes32 {
-        &self.root_secret
     }
 
     /// Returns the current TX ratchet epoch.
@@ -517,70 +525,94 @@ impl HybridRatchet {
         }
 
         // Decide which PQ ratchet extension (if any) fits alongside `plaintext` in the fixed body.
-        let can_kem = self.pending_tx_upgrade.is_none()
+        let fits_kem = ENVELOPE_HEADER_BYTES + MLKEM768_CT_BYTES + plaintext.len() <= body_len;
+        let can_retransmit_kem = self
+            .pending_tx_upgrade
+            .as_ref()
+            .is_some_and(|p| p.need_retransmit)
+            && fits_kem;
+        let can_new_kem = self.pending_tx_upgrade.is_none()
             && self
                 .peer_receiver
                 .as_ref()
                 .is_some_and(|p| self.last_kem_peer_ek_id != Some(p.ek_id))
-            && ENVELOPE_HEADER_BYTES + MLKEM768_CT_BYTES + plaintext.len() <= body_len;
+            && fits_kem;
+        let can_kem = can_retransmit_kem || can_new_kem;
 
         let can_advertise = self.need_advertise_ek
             && ENVELOPE_HEADER_BYTES + MLKEM768_EK_BYTES + plaintext.len() <= body_len;
 
         // Fair interleaving: if our previous turn was a KEM encapsulation and peer still needs our EK,
         // advertise our EK next so both directions advance hybrid PQ epochs symmetrically.
-        let (flag, header_x25519_pk, ext_id, ext_bytes, carried_pq) =
-            if can_advertise && (!can_kem || self.last_sent_was_kem) {
-                self.need_advertise_ek = false;
-                self.last_sent_was_kem = false;
+        let (flag, header_x25519_pk, ext_id, ext_bytes, carried_pq) = if can_advertise
+            && (!can_kem || self.last_sent_was_kem)
+        {
+            self.need_advertise_ek = false;
+            self.last_sent_was_kem = false;
+            (
+                FLAG_ADVERTISE_EK,
+                self.my_receiver.x25519_pk,
+                self.my_receiver.ek_id,
+                self.my_receiver.mlkem_ek_bytes.clone(),
+                true,
+            )
+        } else if can_retransmit_kem {
+            if let Some(pending) = self.pending_tx_upgrade.as_mut() {
+                pending.need_retransmit = false;
+                pending.stale_ack_strikes = 0;
+                self.last_sent_was_kem = true;
                 (
-                    FLAG_ADVERTISE_EK,
-                    self.my_receiver.x25519_pk,
-                    self.my_receiver.ek_id,
-                    self.my_receiver.mlkem_ek_bytes.clone(),
+                    FLAG_KEM_CIPHERTEXT,
+                    pending.eph_x25519_pk,
+                    pending.peer_ek_id,
+                    pending.mlkem_ct.clone(),
                     true,
                 )
-            } else if can_kem {
-                if let Some(peer) = self.peer_receiver.as_ref() {
-                    let eph_sk = X25519StaticSecret::random();
-                    let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
-                    let peer_x_pk = X25519PublicKey::from(peer.x25519_pk);
-                    let dh_ss = eph_sk.diffie_hellman(&peer_x_pk);
-                    let (mlkem_ct, pq_ss) = peer.mlkem_ek.encapsulate();
-
-                    let mix_secret = derive_hybrid_mix(
-                        dh_ss.as_bytes(),
-                        pq_ss.as_slice(),
-                        peer.ek_id,
-                        self.tx.epoch.saturating_add(1),
-                    );
-                    self.pending_tx_upgrade = Some(PendingTxUpgrade {
-                        target_epoch: self.tx.epoch.saturating_add(1),
-                        mix_secret,
-                        stale_ack_strikes: 0,
-                    });
-                    self.last_kem_peer_ek_id = Some(peer.ek_id);
-                    self.last_sent_was_kem = true;
-
-                    (
-                        FLAG_KEM_CIPHERTEXT,
-                        eph_pk,
-                        peer.ek_id,
-                        mlkem_ct.as_slice().to_vec(),
-                        true,
-                    )
-                } else {
-                    (FLAG_NONE, self.my_receiver.x25519_pk, 0, Vec::new(), false)
-                }
             } else {
                 (FLAG_NONE, self.my_receiver.x25519_pk, 0, Vec::new(), false)
-            };
+            }
+        } else if can_new_kem {
+            if let Some(peer) = self.peer_receiver.as_ref() {
+                let eph_sk = X25519StaticSecret::random();
+                let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
+                let peer_x_pk = X25519PublicKey::from(peer.x25519_pk);
+                let dh_ss = eph_sk.diffie_hellman(&peer_x_pk);
+                if !dh_ss.was_contributory() {
+                    return Err(CoreError::CryptoFailure(
+                        "non-contributory x25519 peer public key",
+                    ));
+                }
+                let (mlkem_ct, pq_ss) = peer.mlkem_ek.encapsulate();
+                let mlkem_ct_vec = mlkem_ct.as_slice().to_vec();
+
+                let target_epoch = self.tx.epoch.saturating_add(1);
+                let mix_secret =
+                    derive_hybrid_mix(dh_ss.as_bytes(), pq_ss.as_slice(), peer.ek_id, target_epoch);
+                self.pending_tx_upgrade = Some(PendingTxUpgrade {
+                    target_epoch,
+                    peer_ek_id: peer.ek_id,
+                    eph_x25519_pk: eph_pk,
+                    mlkem_ct: mlkem_ct_vec.clone(),
+                    mix_secret,
+                    stale_ack_strikes: 0,
+                    need_retransmit: false,
+                });
+                self.last_kem_peer_ek_id = Some(peer.ek_id);
+                self.last_sent_was_kem = true;
+
+                (FLAG_KEM_CIPHERTEXT, eph_pk, peer.ek_id, mlkem_ct_vec, true)
+            } else {
+                (FLAG_NONE, self.my_receiver.x25519_pk, 0, Vec::new(), false)
+            }
+        } else {
+            (FLAG_NONE, self.my_receiver.x25519_pk, 0, Vec::new(), false)
+        };
 
         let (epoch, seq, msg_key) = self.tx.next_message_key();
         let ack_peer_epoch = self.rx_active.epoch;
 
         // Fill body with CSPRNG padding first so trailing padding bytes carry zero leakage.
-        let mut body = vec![0u8; body_len];
+        let mut body = Zeroizing::new(vec![0u8; body_len]);
         getrandom::fill(&mut body)
             .map_err(|_| CoreError::CryptoFailure("os csprng unavailable for envelope padding"))?;
 
@@ -614,12 +646,12 @@ impl HybridRatchet {
             .encrypt(
                 &XNonce::from(nonce_bytes),
                 Payload {
-                    msg: &body,
+                    msg: body.as_slice(),
                     aad: &aad,
                 },
             )
             .map_err(|_| CoreError::CryptoFailure("envelope aead encryption failed"))?;
-        body.zeroize();
+        drop(body);
 
         let mut wire = Vec::with_capacity(self.config.envelope_bytes());
         wire.extend_from_slice(&nonce_bytes);
@@ -658,25 +690,26 @@ impl HybridRatchet {
 
         let cipher = XChaCha20Poly1305::new(msg_key.as_bytes().into());
         let aad = build_envelope_aad(expected_epoch, expected_seq);
-        let mut body = match cipher.decrypt(
-            &XNonce::from(nonce_bytes),
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        ) {
-            Ok(plain) => plain,
-            Err(_) => {
-                // Restore key so an unauthenticated envelope cannot burn a legitimate sequence slot.
-                if let Some(state) = self.find_rx_epoch_mut(expected_epoch) {
-                    state.restore_skipped_key(expected_seq, msg_key);
+        let body = Zeroizing::new(
+            match cipher.decrypt(
+                &XNonce::from(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            ) {
+                Ok(plain) => plain,
+                Err(_) => {
+                    // Restore key so an unauthenticated envelope cannot burn a legitimate sequence slot.
+                    if let Some(state) = self.find_rx_epoch_mut(expected_epoch) {
+                        state.restore_skipped_key(expected_seq, msg_key);
+                    }
+                    return Err(CoreError::AuthenticationFailed);
                 }
-                return Err(CoreError::AuthenticationFailed);
-            }
-        };
+            },
+        );
 
         if body.len() < ENVELOPE_HEADER_BYTES {
-            body.zeroize();
             return Err(CoreError::AuthenticationFailed);
         }
 
@@ -701,52 +734,30 @@ impl HybridRatchet {
             || msg_seq != expected_seq
             || ENVELOPE_HEADER_BYTES + ext_len + pt_len > body.len()
         {
-            body.zeroize();
             return Err(CoreError::AuthenticationFailed);
         }
 
         let ext_slice = &body[ENVELOPE_HEADER_BYTES..ENVELOPE_HEADER_BYTES + ext_len];
-        let plaintext = body
-            [ENVELOPE_HEADER_BYTES + ext_len..ENVELOPE_HEADER_BYTES + ext_len + pt_len]
-            .to_vec();
 
-        // 1. Check if the peer confirmed our pending TX hybrid PQ epoch upgrade.
-        //    If the peer keeps replying with a stale `ack_peer_epoch` twice, our KEM packet was
-        //    likely dropped in transit — clear pending state to self-heal and re-encapsulate!
-        let mut advance_tx_coord_mix = None;
-        if let Some(pending) = &mut self.pending_tx_upgrade {
-            if ack_peer_epoch >= pending.target_epoch {
-                if let Some(done) = self.pending_tx_upgrade.take() {
-                    self.tx.advance_epoch(&done.mix_secret);
-                    advance_tx_coord_mix = Some(done.mix_secret);
-                }
-            } else {
-                pending.stale_ack_strikes = pending.stale_ack_strikes.saturating_add(1);
-                if pending.stale_ack_strikes >= 2 {
-                    self.pending_tx_upgrade = None;
-                    self.last_kem_peer_ek_id = None;
-                }
-            }
+        // Phase 1 (fallible validation & crypto ONLY — zero state mutation yet so errors never desync):
+        enum PreparedExtension {
+            None,
+            AdvanceRx {
+                mix_secret: SecretBytes32,
+                new_receiver_slot: ReceiverKeySlot,
+            },
+            UpdatePeerEk(PeerReceiverKey),
         }
 
-        // If peer is still sending on an older epoch than our active RX epoch, our previous ACK
-        // and fresh ML-KEM EK advertisement may have been lost; re-advertise our current EK.
-        if sender_epoch < self.rx_active.epoch {
-            self.need_advertise_ek = true;
-        }
-
-        // 2. Process any hybrid PQ extension carried by this authenticated message.
-        let mut advance_rx_coord_mix = None;
-        match flag {
+        let prepared_ext = match flag {
             FLAG_NONE => {
                 if ext_len != 0 {
-                    body.zeroize();
                     return Err(CoreError::AuthenticationFailed);
                 }
+                PreparedExtension::None
             }
             FLAG_KEM_CIPHERTEXT => {
                 if ext_len != MLKEM768_CT_BYTES {
-                    body.zeroize();
                     return Err(CoreError::AuthenticationFailed);
                 }
                 let target_epoch = sender_epoch.saturating_add(1);
@@ -759,23 +770,23 @@ impl HybridRatchet {
                     let pq_ss = slot.mlkem_dk.decapsulate(&ct);
                     let sender_x = X25519PublicKey::from(sender_x25519_pk);
                     let dh_ss = slot.x25519_sk.diffie_hellman(&sender_x);
-
+                    if !dh_ss.was_contributory() {
+                        return Err(CoreError::AuthenticationFailed);
+                    }
                     let mix_secret =
                         derive_hybrid_mix(dh_ss.as_bytes(), pq_ss.as_slice(), ext_id, target_epoch);
-                    self.advance_rx_epoch(&mix_secret);
-                    advance_rx_coord_mix = Some(mix_secret);
-
-                    // Rotate our local ML-KEM-768 + X25519 receiver slot for post-compromise security.
                     let next_ek_id = self.my_receiver.ek_id.saturating_add(1);
-                    let new_slot = ReceiverKeySlot::generate(next_ek_id)?;
-                    let old_slot = std::mem::replace(&mut self.my_receiver, new_slot);
-                    self.prev_receiver = Some(old_slot);
-                    self.need_advertise_ek = true;
+                    let new_receiver_slot = ReceiverKeySlot::generate(next_ek_id)?;
+                    PreparedExtension::AdvanceRx {
+                        mix_secret,
+                        new_receiver_slot,
+                    }
+                } else {
+                    PreparedExtension::None
                 }
             }
             FLAG_ADVERTISE_EK => {
                 if ext_len != MLKEM768_EK_BYTES {
-                    body.zeroize();
                     return Err(CoreError::AuthenticationFailed);
                 }
                 let parsed_ek = parse_mlkem_ek(ext_slice)?;
@@ -784,20 +795,65 @@ impl HybridRatchet {
                     .as_ref()
                     .is_none_or(|existing| ext_id > existing.ek_id);
                 if is_newer {
-                    self.peer_receiver = Some(PeerReceiverKey {
+                    PreparedExtension::UpdatePeerEk(PeerReceiverKey {
                         ek_id: ext_id,
                         x25519_pk: sender_x25519_pk,
                         mlkem_ek: parsed_ek,
-                    });
+                    })
+                } else {
+                    PreparedExtension::None
                 }
             }
-            _ => {
-                body.zeroize();
-                return Err(CoreError::AuthenticationFailed);
+            _ => return Err(CoreError::AuthenticationFailed),
+        };
+
+        let plaintext = body
+            [ENVELOPE_HEADER_BYTES + ext_len..ENVELOPE_HEADER_BYTES + ext_len + pt_len]
+            .to_vec();
+        drop(body);
+
+        // Phase 2 (infallible atomic state commit):
+        // 2a. Confirm pending TX hybrid PQ upgrade, or schedule an idempotent retry of the EXACT SAME
+        //     KEM ciphertext if 2+ stale ACKs arrive (eliminating concurrent burst split-brain!).
+        let mut advance_tx_coord_mix = None;
+        if let Some(pending) = &mut self.pending_tx_upgrade {
+            if ack_peer_epoch >= pending.target_epoch {
+                if let Some(done) = self.pending_tx_upgrade.take() {
+                    self.tx.advance_epoch(&done.mix_secret);
+                    advance_tx_coord_mix = Some(done.mix_secret.clone());
+                }
+            } else {
+                pending.stale_ack_strikes = pending.stale_ack_strikes.saturating_add(1);
+                if pending.stale_ack_strikes >= 2 {
+                    pending.need_retransmit = true;
+                }
             }
         }
 
-        body.zeroize();
+        // If peer is still sending on an older epoch than our active RX epoch, re-advertise our EK.
+        if sender_epoch < self.rx_active.epoch {
+            self.need_advertise_ek = true;
+        }
+
+        // 2b. Commit prepared RX extension.
+        let mut advance_rx_coord_mix = None;
+        match prepared_ext {
+            PreparedExtension::None => {}
+            PreparedExtension::AdvanceRx {
+                mix_secret,
+                new_receiver_slot,
+            } => {
+                self.advance_rx_epoch(&mix_secret);
+                advance_rx_coord_mix = Some(mix_secret);
+                let old_slot = std::mem::replace(&mut self.my_receiver, new_receiver_slot);
+                self.prev_receiver = Some(old_slot);
+                self.need_advertise_ek = true;
+            }
+            PreparedExtension::UpdatePeerEk(peer_key) => {
+                self.peer_receiver = Some(peer_key);
+            }
+        }
+
         Ok(DecryptedEnvelope {
             plaintext,
             sender_epoch,
@@ -855,7 +911,6 @@ impl HybridRatchet {
         };
         HybridRatchetSnapshot {
             role: self.role,
-            root_secret: *self.root_secret.as_bytes(),
             tx: ContentTxSnapshot {
                 next_epoch_seed: *self.tx.next_epoch_seed.as_bytes(),
                 chain_key: *self.tx.chain_key.as_bytes(),
@@ -880,8 +935,12 @@ impl HybridRatchet {
                 .as_ref()
                 .map(|p| PendingUpgradeSnapshot {
                     target_epoch: p.target_epoch,
+                    peer_ek_id: p.peer_ek_id,
+                    eph_x25519_pk: p.eph_x25519_pk,
+                    mlkem_ct: p.mlkem_ct.clone(),
                     mix_secret: *p.mix_secret.as_bytes(),
                     stale_ack_strikes: p.stale_ack_strikes,
+                    need_retransmit: p.need_retransmit,
                 }),
             need_advertise_ek: self.need_advertise_ek,
             last_sent_was_kem: self.last_sent_was_kem,
@@ -889,19 +948,19 @@ impl HybridRatchet {
     }
 
     pub(crate) fn from_snapshot(
-        snap: HybridRatchetSnapshot,
+        snap: &HybridRatchetSnapshot,
         config: ThresholdConfig,
     ) -> Result<Self, CoreError> {
-        let restore_rx = |s: ContentRxEpochSnapshot| ContentRxEpoch {
+        let restore_rx = |s: &ContentRxEpochSnapshot| ContentRxEpoch {
             epoch: s.epoch,
             next_epoch_seed: SecretBytes32::from_bytes(s.next_epoch_seed),
             chain_key: SecretBytes32::from_bytes(s.chain_key),
             next_chain_seq: s.next_chain_seq,
             skipped_keys: s
                 .skipped_keys
-                .into_iter()
+                .iter()
                 .take(MAX_SKIPPED_SLOTS)
-                .map(|(seq, k)| (seq, SecretBytes32::from_bytes(k)))
+                .map(|&(seq, k)| (seq, SecretBytes32::from_bytes(k)))
                 .collect(),
         };
         let my_receiver = ReceiverKeySlot::from_parts(
@@ -918,7 +977,7 @@ impl HybridRatchet {
             None => None,
         };
         let peer_receiver = match snap.peer_receiver {
-            Some(peer) => Some(PeerReceiverKey {
+            Some(ref peer) => Some(PeerReceiverKey {
                 ek_id: peer.ek_id,
                 x25519_pk: peer.x25519_pk,
                 mlkem_ek: parse_mlkem_ek(&peer.mlkem_ek_bytes)?,
@@ -926,21 +985,20 @@ impl HybridRatchet {
             None => None,
         };
         let mut rx_history = VecDeque::with_capacity(MAX_HISTORY_EPOCHS);
-        for old in snap.rx_history.into_iter().take(MAX_HISTORY_EPOCHS) {
+        for old in snap.rx_history.iter().take(MAX_HISTORY_EPOCHS) {
             rx_history.push_back(restore_rx(old));
         }
 
         Ok(Self {
             role: snap.role,
             config,
-            root_secret: SecretBytes32::from_bytes(snap.root_secret),
             tx: ContentTxChain {
                 next_epoch_seed: SecretBytes32::from_bytes(snap.tx.next_epoch_seed),
                 chain_key: SecretBytes32::from_bytes(snap.tx.chain_key),
                 epoch: snap.tx.epoch,
                 next_seq: snap.tx.next_seq,
             },
-            rx_active: restore_rx(snap.rx_active),
+            rx_active: restore_rx(&snap.rx_active),
             rx_history,
             my_receiver,
             prev_receiver,
@@ -948,8 +1006,12 @@ impl HybridRatchet {
             last_kem_peer_ek_id: snap.last_kem_peer_ek_id,
             pending_tx_upgrade: snap.pending_tx_upgrade.as_ref().map(|p| PendingTxUpgrade {
                 target_epoch: p.target_epoch,
+                peer_ek_id: p.peer_ek_id,
+                eph_x25519_pk: p.eph_x25519_pk,
+                mlkem_ct: p.mlkem_ct.clone(),
                 mix_secret: SecretBytes32::from_bytes(p.mix_secret),
                 stale_ack_strikes: p.stale_ack_strikes,
+                need_retransmit: p.need_retransmit,
             }),
             need_advertise_ek: snap.need_advertise_ek,
             last_sent_was_kem: snap.last_sent_was_kem,

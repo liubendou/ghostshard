@@ -70,9 +70,21 @@ async function apiJson(path, options) {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
-  const data = await res.json();
+  const rawText = await res.text();
+  let data = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch (_) {
+      data = null;
+    }
+  }
   if (!res.ok) {
-    throw new Error(data && data.error ? data.error : "Request failed (" + res.status + ")");
+    const msg =
+      (data && data.error) ||
+      (rawText && rawText.slice(0, 180)) ||
+      "Request failed (" + res.status + ")";
+    throw new Error(msg);
   }
   return data;
 }
@@ -91,10 +103,6 @@ function formatHexGrid(hexStr) {
     lines.push(addr + "  " + left.padEnd(23, " ") + "  " + right);
   }
   return lines.join("\n");
-}
-
-function peerLabel(peer) {
-  return peer === "alice" ? "Alice (Initiator)" : "Bob (Responder)";
 }
 
 function renderAll(snapshot) {
@@ -269,6 +277,8 @@ function renderCarriers(snapshot) {
     row.appendChild(stats);
 
     const commitCarrierFaults = async () => {
+      if (state.busy) return;
+      setBusy(true);
       const dropInput = row.querySelector('input[data-field="drop_rate"]');
       const poisonInput = row.querySelector('input[data-field="poison_rate"]');
       const payload = {
@@ -287,6 +297,8 @@ function renderCarriers(snapshot) {
         renderAll(updated);
       } catch (err) {
         showBanner(err.message);
+      } finally {
+        setBusy(false);
       }
     };
 
@@ -627,11 +639,11 @@ function renderPipelineSvg(trace) {
   svg.appendChild(rSub2);
 
   // Draw 9 shard nodes & connecting curves
+  let rowIndexA = 0;
+  let rowIndexB = 0;
   for (const shard of trace.shards) {
-    const isA = shard.shard_index < 4;
-    const rowY = isA
-      ? 40 + shard.shard_index * 18
-      : 140 + (shard.shard_index - 4) * 16;
+    const isA = shard.carrier_slot === "a";
+    const rowY = isA ? 40 + rowIndexA++ * 18 : 140 + rowIndexB++ * 16;
 
     const stored = shard.dispatch_state === "stored";
     const used = shard.used_in_quorum;
@@ -707,6 +719,7 @@ function renderPipelineSvg(trace) {
 }
 
 function renderProofSelector(snapshot) {
+  const prevTamper = el.tamperSelect.value;
   clearChildren(el.proofSelector);
   clearChildren(el.tamperSelect);
 
@@ -747,6 +760,9 @@ function renderProofSelector(snapshot) {
     opt.value = String(i);
     opt.textContent = "Tamper shard #" + i + " (flip 1 bit)";
     el.tamperSelect.appendChild(opt);
+  }
+  if (prevTamper !== "" && Number(prevTamper) < total) {
+    el.tamperSelect.value = prevTamper;
   }
 }
 
@@ -864,7 +880,8 @@ async function applyFaultPreset(presetKey) {
   };
 
   const steps = presets[presetKey];
-  if (!steps) return;
+  if (!steps || state.busy) return;
+  setBusy(true);
   try {
     showBanner("");
     let snap = null;
@@ -877,6 +894,8 @@ async function applyFaultPreset(presetKey) {
     if (snap) renderAll(snap);
   } catch (err) {
     showBanner(err.message);
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -918,7 +937,7 @@ function wireEvents() {
 
   for (const modeInput of [el.modeSandbox, el.modeLive]) {
     modeInput.addEventListener("change", async () => {
-      if (!modeInput.checked) return;
+      if (!modeInput.checked || state.busy) return;
       setBusy(true);
       showBanner("");
       try {

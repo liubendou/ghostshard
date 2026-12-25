@@ -185,3 +185,75 @@ fn dropped_pq_kem_and_dropped_ek_advertise_messages_self_heal_and_still_advance_
         "alice should self-heal and advance PQ epoch"
     );
 }
+
+#[test]
+fn concurrent_async_burst_stale_acks_trigger_idempotent_kem_retry_with_zero_split_brain() {
+    let cfg = ThresholdConfig::default();
+    let (mut alice, invite) = Session::new_initiator(cfg).unwrap();
+    let mut bob = Session::from_invite(&invite, cfg).unwrap();
+
+    // 1. Bob sends KEM(M1) for target_epoch=1 (in flight, delayed).
+    let bob_kem_orig = bob.seal_message(b"bob-kem-orig", 100).unwrap();
+    assert!(bob_kem_orig.carried_pq_ratchet);
+
+    // 2. BEFORE Alice receives Bob's KEM, Alice fires 2 concurrent messages carrying stale ack=0!
+    let a0 = alice.seal_message(b"alice-concurrent-0", 101).unwrap();
+    let a1 = alice.seal_message(b"alice-concurrent-1", 102).unwrap();
+
+    // 3. Both stale-ack messages reach Bob first -> triggers stale_ack_strikes >= 2 (need_retransmit=true)!
+    assert_eq!(
+        deliver_subset(&mut bob, &a0, &[0, 4, 8])
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        b"alice-concurrent-0"
+    );
+    assert_eq!(
+        deliver_subset(&mut bob, &a1, &[1, 5, 7])
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        b"alice-concurrent-1"
+    );
+
+    // 4. Now Bob's ORIGINAL KEM(M1) finally reaches Alice -> Alice advances RX to epoch=1 using M1!
+    assert_eq!(
+        deliver_subset(&mut alice, &bob_kem_orig, &[2, 6, 8])
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        b"bob-kem-orig"
+    );
+    assert_eq!(alice.rx_epoch(), 1);
+
+    // 5. Bob sends next message carrying the IDEMPOTENT retry of KEM(M1) (same mix_secret M1!).
+    let bob_retry = bob.seal_message(b"bob-idempotent-retry", 103).unwrap();
+    assert!(bob_retry.carried_pq_ratchet);
+    assert_eq!(
+        deliver_subset(&mut alice, &bob_retry, &[0, 5, 7])
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        b"bob-idempotent-retry"
+    );
+
+    // 6. Alice replies with ack_peer_epoch=1 -> Bob advances TX to epoch=1 using the SAME M1!
+    let a2 = alice.seal_message(b"alice-ack-epoch1", 104).unwrap();
+    assert_eq!(
+        deliver_subset(&mut bob, &a2, &[3, 6, 8])
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        b"alice-ack-epoch1"
+    );
+    assert_eq!(bob.tx_epoch(), 1);
+
+    // 7. Bob's epoch-1 message MUST decrypt cleanly on Alice (ZERO split-brain!).
+    let bob_ep1 = bob.seal_message(b"bob-epoch-1-verified", 105).unwrap();
+    assert_eq!(bob_ep1.epoch, 1);
+    let rec = deliver_subset(&mut alice, &bob_ep1, &[4, 6, 8])
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.plaintext, b"bob-epoch-1-verified");
+    assert_eq!(rec.epoch, 1);
+}

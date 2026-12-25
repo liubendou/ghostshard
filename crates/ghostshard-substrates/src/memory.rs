@@ -244,7 +244,7 @@ impl SubstrateAdapter for MemoryFaultySubstrate {
         let truncate_rate = guard.profile.truncate_rate;
 
         for blob in stored {
-            // Optional active poisoning: inject a tampered blob ALONGSIDE or replacing depending on roll.
+            // Optional active poisoning: inject a tampered blob alongside the honest blob.
             if poison_rate > 0.0 && guard.next_unit_f64() < poison_rate {
                 let mut mutated = blob.as_bytes().to_vec();
                 if mutated.len() == SHARD_WIRE_BYTES {

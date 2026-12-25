@@ -13,12 +13,11 @@ use ghostshard_substrates::{
     ShardRouter, probe_bittorrent_dht, probe_blind_relays,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 const MAX_HISTORY_MESSAGES: usize = 80;
 const MAX_AUDIT_EVENTS: usize = 120;
 const MAX_TEXT_BYTES: usize = 2_000;
-const PROOF_SNAPSHOT_PASS: &[u8] = b"ghostshard-viz-ephemeral-proof-snapshot";
 
 /// Operating transport mode for the live workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +291,7 @@ pub struct SwitchModeRequest {
 struct ProofContext {
     epoch: u32,
     seq: u64,
-    receiver_pre_snapshot: Vec<u8>,
+    receiver_baseline: Session,
     blobs: Vec<(u8, RawShardBlob)>,
 }
 
@@ -318,15 +317,24 @@ struct InnerWorkbench {
 #[derive(Clone)]
 pub struct WorkbenchState {
     inner: Arc<Mutex<InnerWorkbench>>,
+    snapshot_cache: Arc<RwLock<WorkbenchSnapshot>>,
 }
 
 impl WorkbenchState {
     /// Initializes a clean Alice/Bob post-quantum pairing session and deterministic sandbox carriers.
     pub fn new() -> Result<Self, String> {
         let inner = build_fresh_workbench(TransportMode::Sandbox, Vec::new())?;
+        let snap = build_snapshot(&inner);
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            snapshot_cache: Arc::new(RwLock::new(snap)),
         })
+    }
+
+    async fn publish_snapshot(&self, snap: WorkbenchSnapshot) -> WorkbenchSnapshot {
+        let mut cache = self.snapshot_cache.write().await;
+        *cache = snap.clone();
+        snap
     }
 
     /// Seeds one real introductory Bob-to-Alice exchange over Sandbox carriers so the UI opens live.
@@ -340,22 +348,24 @@ impl WorkbenchState {
         Ok(())
     }
 
-    /// Returns a complete sanitized UI snapshot.
+    /// Returns a complete sanitized UI snapshot without blocking on active network I/O.
     pub async fn snapshot(&self) -> WorkbenchSnapshot {
-        let guard = self.inner.lock().await;
-        build_snapshot(&guard)
+        self.snapshot_cache.read().await.clone()
     }
 
     /// Resets the paired session and clears simulated carrier storage while keeping active mode & health data.
     pub async fn reset(&self) -> Result<WorkbenchSnapshot, String> {
-        let mut guard = self.inner.lock().await;
-        let mode = guard.mode;
-        let health = guard.live_health.clone();
-        let existing_live = guard.live_router.clone();
-        let mut fresh = build_fresh_workbench(mode, health)?;
-        fresh.live_router = existing_live;
-        *guard = fresh;
-        Ok(build_snapshot(&guard))
+        let snap = {
+            let mut guard = self.inner.lock().await;
+            let mode = guard.mode;
+            let health = guard.live_health.clone();
+            let existing_live = guard.live_router.clone();
+            let mut fresh = build_fresh_workbench(mode, health)?;
+            fresh.live_router = existing_live;
+            *guard = fresh;
+            build_snapshot(&guard)
+        };
+        Ok(self.publish_snapshot(snap).await)
     }
 
     /// Hot-updates one simulated carrier's fault injection profile.
@@ -373,31 +383,47 @@ impl WorkbenchState {
             return Err("extra_latency_ms must be <= 5000".into());
         }
 
-        let guard = self.inner.lock().await;
-        let target = match req.carrier {
-            CarrierSlot::A => &guard.sim_a,
-            CarrierSlot::B => &guard.sim_b,
+        let snap = {
+            let guard = self.inner.lock().await;
+            let target = match req.carrier {
+                CarrierSlot::A => &guard.sim_a,
+                CarrierSlot::B => &guard.sim_b,
+            };
+            let mut profile = target.fault_profile();
+            profile.offline = req.offline;
+            profile.drop_rate = req.drop_rate;
+            profile.poison_rate = req.poison_rate;
+            profile.extra_latency_ms = req.extra_latency_ms;
+            profile.seed = profile.seed.wrapping_add(0x101);
+            target.set_fault_profile(profile);
+            build_snapshot(&guard)
         };
-        let mut profile = target.fault_profile();
-        profile.offline = req.offline;
-        profile.drop_rate = req.drop_rate;
-        profile.poison_rate = req.poison_rate;
-        profile.extra_latency_ms = req.extra_latency_ms;
-        // Advance deterministic seed slightly so repeated changes vary smoothly.
-        profile.seed = profile.seed.wrapping_add(0x101);
-        target.set_fault_profile(profile);
-        Ok(build_snapshot(&guard))
+        Ok(self.publish_snapshot(snap).await)
     }
 
     /// Switches between Sandbox simulator and real Live public internet carriers.
     pub async fn switch_mode(&self, mode: TransportMode) -> Result<WorkbenchSnapshot, String> {
-        let mut guard = self.inner.lock().await;
-        if mode == TransportMode::Live && guard.live_router.is_none() {
-            let live_router = build_live_router()?;
-            guard.live_router = Some(live_router);
-        }
-        guard.mode = mode;
-        Ok(build_snapshot(&guard))
+        let need_live = {
+            let guard = self.inner.lock().await;
+            mode == TransportMode::Live && guard.live_router.is_none()
+        };
+        let built_live = if need_live {
+            Some(build_live_router_async().await?)
+        } else {
+            None
+        };
+
+        let snap = {
+            let mut guard = self.inner.lock().await;
+            if let Some(router) = built_live
+                && guard.live_router.is_none()
+            {
+                guard.live_router = Some(router);
+            }
+            guard.mode = mode;
+            build_snapshot(&guard)
+        };
+        Ok(self.publish_snapshot(snap).await)
     }
 
     /// Probes real public blind relays and global BitTorrent DHT bootstrap reachability.
@@ -414,9 +440,12 @@ impl WorkbenchState {
         entries.push(dht_entry);
         entries.append(&mut relay_entries);
 
-        let mut guard = self.inner.lock().await;
-        guard.live_health = entries;
-        build_snapshot(&guard)
+        let snap = {
+            let mut guard = self.inner.lock().await;
+            guard.live_health = entries;
+            build_snapshot(&guard)
+        };
+        self.publish_snapshot(snap).await
     }
 
     /// Encrypts, shreds, dispatches across carriers, polls recipient, and records full telemetry.
@@ -433,20 +462,27 @@ impl WorkbenchState {
             ));
         }
 
+        let need_live = {
+            let guard = self.inner.lock().await;
+            guard.mode == TransportMode::Live && guard.live_router.is_none()
+        };
+        if need_live {
+            let live_r = build_live_router_async().await?;
+            let mut guard = self.inner.lock().await;
+            if guard.live_router.is_none() {
+                guard.live_router = Some(live_r);
+            }
+        }
+
         let mut guard = self.inner.lock().await;
         let mode = guard.mode;
         let cfg = guard.config;
         let router = match mode {
             TransportMode::Sandbox => Arc::clone(&guard.sandbox_router),
-            TransportMode::Live => {
-                if guard.live_router.is_none() {
-                    guard.live_router = Some(build_live_router()?);
-                }
-                match guard.live_router.as_ref() {
-                    Some(r) => Arc::clone(r),
-                    None => return Err("live router unavailable".into()),
-                }
-            }
+            TransportMode::Live => match guard.live_router.as_ref() {
+                Some(r) => Arc::clone(r),
+                None => return Err("live router unavailable".into()),
+            },
         };
 
         let receiver_peer = match req.sender {
@@ -454,13 +490,13 @@ impl WorkbenchState {
             SenderPeer::Bob => SenderPeer::Alice,
         };
 
-        // Snapshot recipient BEFORE delivery so the Interactive < k Threshold Proof Lab can run
-        // genuine `ghostshard-core` reconstruction on any user-chosen subset of these exact 9 blobs!
-        let receiver_pre_snapshot = match receiver_peer {
-            SenderPeer::Alice => guard.alice.export_sealed_state(PROOF_SNAPSHOT_PASS),
-            SenderPeer::Bob => guard.bob.export_sealed_state(PROOF_SNAPSHOT_PASS),
+        // Fast zero-KDF in-memory clone BEFORE delivery so the Interactive < k Threshold Proof Lab
+        // executes genuine `ghostshard-core` reconstruction without running Argon2id on Tokio workers.
+        let receiver_baseline = match receiver_peer {
+            SenderPeer::Alice => guard.alice.clone_in_memory(),
+            SenderPeer::Bob => guard.bob.clone_in_memory(),
         }
-        .map_err(|e| format!("failed to snapshot proof baseline: {e}"))?;
+        .map_err(|e| format!("failed to clone proof baseline: {e}"))?;
 
         let now = unix_now();
         let outbound = match req.sender {
@@ -713,11 +749,13 @@ impl WorkbenchState {
         guard.proof_context = Some(ProofContext {
             epoch,
             seq,
-            receiver_pre_snapshot,
+            receiver_baseline,
             blobs: proof_blobs,
         });
 
-        Ok(build_snapshot(&guard))
+        let snap = build_snapshot(&guard);
+        drop(guard);
+        Ok(self.publish_snapshot(snap).await)
     }
 
     /// Runs a real `ghostshard-core` cryptographic reconstruction proof against the latest message's
@@ -747,9 +785,10 @@ impl WorkbenchState {
         }
         unique_indices.sort_unstable();
 
-        let mut temp_session =
-            Session::import_sealed_state(&ctx.receiver_pre_snapshot, PROOF_SNAPSHOT_PASS)
-                .map_err(|e| format!("proof session restore failed: {e}"))?;
+        let mut temp_session = ctx
+            .receiver_baseline
+            .clone_in_memory()
+            .map_err(|e| format!("proof session clone failed: {e}"))?;
 
         let mut verified_indices = Vec::new();
         let mut rejected_indices = Vec::new();
@@ -770,6 +809,20 @@ impl WorkbenchState {
             } else {
                 raw_blob.clone()
             };
+
+            if recovered_text.is_some() {
+                // Once k shards already reconstructed the message, verify each surplus shard
+                // independently against a fresh baseline so intact surplus shards are never mislabeled!
+                let mut surplus_check = ctx
+                    .receiver_baseline
+                    .clone_in_memory()
+                    .map_err(|e| format!("surplus proof clone failed: {e}"))?;
+                match surplus_check.ingest_candidate_shard(ctx.epoch, ctx.seq, idx, &candidate) {
+                    Ok(_) => verified_indices.push(idx),
+                    Err(_) => rejected_indices.push(idx),
+                }
+                continue;
+            }
 
             match temp_session.ingest_candidate_shard(ctx.epoch, ctx.seq, idx, &candidate) {
                 Ok(Some(msg)) => {
@@ -869,12 +922,6 @@ fn build_fresh_workbench(
         .map_err(|e| e.to_string())?,
     );
 
-    let live_router = if mode == TransportMode::Live {
-        Some(build_live_router()?)
-    } else {
-        None
-    };
-
     Ok(InnerWorkbench {
         mode,
         config,
@@ -883,7 +930,7 @@ fn build_fresh_workbench(
         sim_a,
         sim_b,
         sandbox_router,
-        live_router,
+        live_router: None,
         next_trace_id: 1,
         next_event_id: 1,
         messages: VecDeque::new(),
@@ -894,7 +941,7 @@ fn build_fresh_workbench(
     })
 }
 
-fn build_live_router() -> Result<Arc<ShardRouter>, String> {
+async fn build_live_router_async() -> Result<Arc<ShardRouter>, String> {
     let dht = Arc::new(
         MainlineDhtAdapter::new(MainlineDhtConfig {
             bootstrap_nodes: None,
@@ -905,6 +952,8 @@ fn build_live_router() -> Result<Arc<ShardRouter>, String> {
         })
         .map_err(|e| format!("failed to initialize Mainline DHT adapter: {e}"))?,
     );
+    // Allow brief non-blocking DHT bootstrap before returning so public UDP DHT is ready if reachable.
+    let _ = dht.wait_bootstrapped(Duration::from_secs(3)).await;
     let relays = Arc::new(
         BlindRelayPoolAdapter::new(BlindRelayConfig::default())
             .map_err(|e| format!("failed to initialize blind relay pool: {e}"))?,

@@ -155,3 +155,16 @@ fn fewer_than_k_shards_never_reconstructs_and_repeated_plaintext_has_no_pattern_
         m2.shards[0].put_request.coordinate
     );
 }
+
+#[test]
+fn deserializing_invalid_threshold_config_or_raw_shard_blob_never_bypasses_invariants() {
+    assert!(serde_json::from_str::<ThresholdConfig>(r#"{"k":1,"n":9}"#).is_err());
+    assert!(serde_json::from_str::<ThresholdConfig>(r#"{"k":9,"n":9}"#).is_err());
+    assert!(serde_json::from_str::<ThresholdConfig>(r#"{"k":3,"n":40}"#).is_err());
+    assert!(serde_json::from_str::<ThresholdConfig>(r#"{"k":3,"n":9}"#).is_ok());
+
+    assert!(serde_json::from_str::<RawShardBlob>("[]").is_err());
+    let oversized = vec![0u8; 2_000];
+    let oversized_json = serde_json::to_string(&oversized).unwrap();
+    assert!(serde_json::from_str::<RawShardBlob>(&oversized_json).is_err());
+}

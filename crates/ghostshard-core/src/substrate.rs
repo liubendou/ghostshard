@@ -2,32 +2,43 @@ use std::fmt;
 
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use k256::schnorr::SigningKey as Bip340SigningKey;
+use k256::schnorr::signature::hazmat::PrehashSigner;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, SubstrateError};
 use crate::types::{RawShardBlob, SecretBytes32, ShardCoordinate, SubstrateId};
 
-/// Opaque, zeroizing one-time Ed25519 signing handle passed to a `SubstrateAdapter` on writes.
+/// Opaque, zeroizing one-time signing handle passed to a `SubstrateAdapter` on writes.
 ///
-/// Allows heterogeneous carriers (e.g., BitTorrent BEP-44 bencode or blind-relay event envelopes)
-/// to produce valid carrier-native Ed25519 signatures without exposing raw secret bytes in logs.
+/// Supports both Ed25519 (BitTorrent BEP-44 mutable items) and BIP-340 secp256k1 Schnorr
+/// (NIP-01/78 blind relays) with strictly one-time per-slot keys and zero static user identity.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EphemeralWriteAuth {
     signing_seed: SecretBytes32,
     #[zeroize(skip)]
     verifying_key: [u8; 32],
+    bip340_signing_seed: SecretBytes32,
+    #[zeroize(skip)]
+    bip340_xonly_key: [u8; 32],
 }
 
 impl EphemeralWriteAuth {
-    /// Creates a new one-time write authorization handle from a derived 32-byte Ed25519 seed.
-    pub fn from_seed(signing_seed: SecretBytes32) -> Self {
+    /// Creates a new one-time write authorization handle from derived Ed25519 and BIP-340 seeds.
+    pub fn from_seeds(
+        signing_seed: SecretBytes32,
+        bip340_signing_seed: SecretBytes32,
+        bip340_xonly_key: [u8; 32],
+    ) -> Self {
         let verifying_key = SigningKey::from_bytes(signing_seed.as_bytes())
             .verifying_key()
             .to_bytes();
         Self {
             signing_seed,
             verifying_key,
+            bip340_signing_seed,
+            bip340_xonly_key,
         }
     }
 
@@ -36,10 +47,27 @@ impl EphemeralWriteAuth {
         self.verifying_key
     }
 
-    /// Signs arbitrary substrate-specific signable bytes (e.g., BEP-44 mutable item buffer).
+    /// Returns the public 32-byte BIP-340 x-only secp256k1 key for this ephemeral coordinate.
+    pub const fn schnorr_xonly_key(&self) -> [u8; 32] {
+        self.bip340_xonly_key
+    }
+
+    /// Signs arbitrary substrate-specific signable bytes (e.g., BEP-44 mutable item buffer) with Ed25519.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         let signing_key = SigningKey::from_bytes(self.signing_seed.as_bytes());
         signing_key.sign(message).to_bytes()
+    }
+
+    /// Signs a 32-byte prehashed event digest with this coordinate's one-time BIP-340 Schnorr key.
+    pub fn sign_bip340_prehash(&self, digest32: &[u8; 32]) -> Result<[u8; 64], CoreError> {
+        let sk = Bip340SigningKey::from_slice(self.bip340_signing_seed.as_bytes())
+            .map_err(|_| CoreError::CryptoFailure("invalid ephemeral bip340 signing key"))?;
+        let sig = sk
+            .sign_prehash(digest32)
+            .map_err(|_| CoreError::CryptoFailure("bip340 schnorr signing failed"))?;
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&sig.to_bytes());
+        Ok(out)
     }
 
     /// Verifies a 64-byte Ed25519 signature against `verifying_key`.
@@ -111,8 +139,10 @@ pub struct PutReceipt {
 pub struct GetShardRequest {
     /// Ephemeral one-time dead-drop coordinate.
     pub coordinate: ShardCoordinate,
-    /// Expected one-time Ed25519 verifying key (required e.g. by BEP-44 target hash & blind relays).
+    /// Expected one-time Ed25519 verifying key (required e.g. by BEP-44 target hash).
     pub ephemeral_verifying_key: [u8; 32],
+    /// Expected one-time BIP-340 x-only public key (pins relay `authors` filter against `#d` eclipsing).
+    pub ephemeral_schnorr_xonly_key: [u8; 32],
     /// Ratchet epoch being probed.
     pub ratchet_epoch: u32,
     /// Monotonic message sequence being probed.

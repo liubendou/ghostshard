@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -12,9 +12,9 @@ use ghostshard_viz::state::WorkbenchState;
     about = "Local zero-CDN cryptographic war-room and fault-injection workbench for GhostShard"
 )]
 struct Args {
-    /// Local address to bind (defaults strictly to loopback 127.0.0.1).
+    /// Local IP address to bind (defaults strictly to loopback 127.0.0.1; supports IPv6 e.g. ::1).
     #[arg(long, default_value = "127.0.0.1")]
-    bind: String,
+    bind: IpAddr,
 
     /// TCP port to listen on.
     #[arg(long, default_value_t = 8787)]
@@ -28,13 +28,7 @@ struct Args {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    let addr: SocketAddr = match format!("{}:{}", args.bind, args.port).parse() {
-        Ok(a) => a,
-        Err(err) => {
-            eprintln!("invalid bind address: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let addr = SocketAddr::new(args.bind, args.port);
 
     let state = match WorkbenchState::new() {
         Ok(s) => s,
