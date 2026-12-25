@@ -29,29 +29,29 @@ Task 1: Workspace + error + types (ThresholdConfig, Branded Types, ProtocolEvent
 ## Task List
 
 ### Phase 1: Foundation（数学与碎纸基座）
-- [ ] Task 1: 初始化 Cargo Workspace、`ghostshard-core` 错误模型与脱敏 Branded Types
-- [ ] Task 2: 实现领域隔离 `BLAKE3` KDF 与恒定时间 GF(256) Shamir $(k, n)$ 秘密共享
-- [ ] Task 3: 实现门限纠删码 + 846 字节 IND$-CPA 认证碎纸编解码器
+- [x] Task 1: 初始化 Cargo Workspace、`ghostshard-core` 错误模型与脱敏 Branded Types
+- [x] Task 2: 实现领域隔离 `BLAKE3` KDF 与恒定时间 GF(256) Shamir $(k, n)$ 秘密共享
+- [x] Task 3: 实现门限纠删码 + 846 字节 IND$-CPA 认证碎纸编解码器
 
 ### Checkpoint 1: Foundation
-- [ ] `cargo test -p ghostshard-core` 覆盖全部 $\binom{9}{3}=84$ 组合复原与 $<k$ 零信息测试
-- [ ] `cargo clippy -p ghostshard-core --all-targets -- -D warnings` 零警告通过
+- [x] `cargo test -p ghostshard-core` 覆盖全部 $\binom{9}{3}=84$ 组合复原与 $<k$ 零信息测试
+- [x] `cargo clippy -p ghostshard-core --all-targets -- -D warnings` 零警告通过
 
 ### Phase 2: Ratchets & Hopping（跳频与后量子双棘轮）
-- [ ] Task 4: 实现无时钟依赖 `CoordinateRatchet`、一次性 Ed25519 签验派生与前瞻滑动窗口
-- [ ] Task 5: 实现 `PairingBundle` 与 `X25519 + ML-KEM-768` 混合后量子内容双棘轮（含方向切换自动换钥）
+- [x] Task 4: 实现无时钟依赖 `CoordinateRatchet`、一次性 Ed25519 签验派生与前瞻滑动窗口
+- [x] Task 5: 实现 `PairingBundle` 与 `X25519 + ML-KEM-768` 混合后量子内容双棘轮（含方向切换自动换钥）
 
 ### Checkpoint 2: Ratchets & Hopping
-- [ ] 连续丢失 7 条消息、乱序到达与多轮自动后量子换钥单测全部绿灯
+- [x] 连续丢失 7 条消息、乱序到达与多轮自动后量子换钥单测全部绿灯
 
 ### Phase 3: Session Assembly & Adversarial Verification（状态机合拢与对抗验收）
-- [ ] Task 6: 实现 `SubstrateAdapter` 异步契约、`Session` 端到端状态机与 `roundtrip` / `adversarial` / `vectors` 全套集成测试
+- [x] Task 6: 实现 `SubstrateAdapter` 异步契约、`Session` 端到端状态机与 `roundtrip` / `adversarial` / `vectors` 全套集成测试
 
 ### Checkpoint 3: Complete (`protocol-core` V1 Done)
-- [ ] `cargo fmt --all -- --check` 通过
-- [ ] `cargo clippy -p ghostshard-core --all-targets -- -D warnings` 零警告
-- [ ] `cargo test -p ghostshard-core --all-targets` 全部通过（含 6 片丢失 + 脏片投毒 + 重放 + 固定字节长验证）
-- [ ] 核验 `ghostshard-core` 依赖树零网络 IO 库，`cargo doc` 无警告
+- [x] `cargo fmt --all -- --check` 通过
+- [x] `cargo clippy -p ghostshard-core --all-targets -- -D warnings` 零警告
+- [x] `cargo test -p ghostshard-core --all-targets` 全部通过（含 6 片丢失 + 脏片投毒 + 重放 + 固定字节长验证）
+- [x] 核验 `ghostshard-core` 依赖树零网络 IO 库，`cargo doc` 无警告
 
 ## Risks and Mitigations
 | Risk | Impact | Mitigation |

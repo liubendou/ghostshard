@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -154,8 +155,20 @@ impl fmt::Debug for ShardCoordinate {
 }
 
 /// Identifier of a pluggable public-network substrate (e.g., `"bt-dht-bep44"`, `"blind-relay"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SubstrateId(pub &'static str);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SubstrateId(pub Cow<'static, str>);
+
+impl SubstrateId {
+    /// Creates a zero-allocation substrate identifier from a static string literal.
+    pub const fn from_static(id: &'static str) -> Self {
+        Self(Cow::Borrowed(id))
+    }
+
+    /// Borrows the substrate identifier as `&str`.
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
 
 /// Bounded, untrusted or sealed wire shard bytes crossing the `SubstrateAdapter` boundary.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +178,9 @@ impl RawShardBlob {
     /// Validates boundary length (`1..=MAX_RAW_SHARD_BYTES`) and wraps raw wire bytes.
     pub fn new(bytes: Vec<u8>) -> Result<Self, CoreError> {
         if bytes.is_empty() {
-            return Err(CoreError::InvalidParameters("raw shard blob cannot be empty"));
+            return Err(CoreError::InvalidParameters(
+                "raw shard blob cannot be empty",
+            ));
         }
         if bytes.len() > MAX_RAW_SHARD_BYTES {
             return Err(CoreError::PayloadTooLarge {

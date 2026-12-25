@@ -1,8 +1,5 @@
 #![deny(missing_docs)]
-#![cfg_attr(
-    test,
-    allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)
-)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 //! `ghostshard-core`: Zero-server, post-quantum, erasure-coded coordinate-hopping messaging kernel.
 //!
 //! This crate is strictly pure-Rust with zero network I/O dependencies. Pluggable public-network
@@ -18,12 +15,23 @@ pub mod hopping;
 pub mod kdf;
 /// Hybrid X25519 + FIPS 203 ML-KEM-768 bidirectional content ratchet and pairing.
 pub mod ratchet;
+/// Top-level pure-memory 1v1 session state machine combining ratchets, hopping, and erasure coding.
+pub mod session;
 /// Constant-time GF(256) Shamir `(k, n)` threshold secret sharing.
 pub mod shamir;
+/// Pluggable async `SubstrateAdapter` boundary contract and ephemeral write authorization.
+pub mod substrate;
 /// Protocol constants, branded newtypes, threshold configuration, and sanitized telemetry events.
 pub mod types;
 
 pub use error::{CoreError, SubstrateError};
+pub use hopping::{CoordinateRxTracker, CoordinateTxChain, DEFAULT_LOOKAHEAD_WINDOW, ShardTarget};
+pub use ratchet::{HybridRatchet, PAIRING_INVITE_BYTES, PairingInvite};
+pub use session::{OutboundMessage, OutboundShard, ProbeSlot, ReceivedMessage, Session};
+pub use substrate::{
+    EphemeralWriteAuth, FetchedShard, GetShardRequest, PutReceipt, PutShardRequest,
+    SubstrateAdapter,
+};
 pub use types::{
     DEFAULT_THRESHOLD_K, DEFAULT_TOTAL_SHARDS_N, MAX_RAW_SHARD_BYTES, MAX_TOTAL_SHARDS_N,
     MIN_THRESHOLD_K, PROTOCOL_VERSION, PeerRole, ProtocolEvent, RS_CHUNK_BYTES, RawShardBlob,

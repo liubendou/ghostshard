@@ -600,19 +600,18 @@ impl HybridRatchet {
         }
 
         let ext_slice = &body[ENVELOPE_HEADER_BYTES..ENVELOPE_HEADER_BYTES + ext_len];
-        let plaintext =
-            body[ENVELOPE_HEADER_BYTES + ext_len..ENVELOPE_HEADER_BYTES + ext_len + pt_len]
-                .to_vec();
+        let plaintext = body
+            [ENVELOPE_HEADER_BYTES + ext_len..ENVELOPE_HEADER_BYTES + ext_len + pt_len]
+            .to_vec();
 
         // 1. Check if the peer confirmed our pending TX hybrid PQ epoch upgrade.
         let mut advance_tx_coord_mix = None;
         if let Some(pending) = &self.pending_tx_upgrade
             && ack_peer_epoch >= pending.target_epoch
+            && let Some(pending) = self.pending_tx_upgrade.take()
         {
-            if let Some(pending) = self.pending_tx_upgrade.take() {
-                self.tx.advance_epoch(&pending.mix_secret);
-                advance_tx_coord_mix = Some(pending.mix_secret);
-            }
+            self.tx.advance_epoch(&pending.mix_secret);
+            advance_tx_coord_mix = Some(pending.mix_secret);
         }
 
         // 2. Process any hybrid PQ extension carried by this authenticated message.
@@ -647,8 +646,10 @@ impl HybridRatchet {
 
                     // Rotate our local ML-KEM-768 + X25519 receiver slot for post-compromise security.
                     let next_ek_id = self.my_receiver.ek_id.saturating_add(1);
-                    let old_slot =
-                        std::mem::replace(&mut self.my_receiver, ReceiverKeySlot::generate(next_ek_id));
+                    let old_slot = std::mem::replace(
+                        &mut self.my_receiver,
+                        ReceiverKeySlot::generate(next_ek_id),
+                    );
                     self.prev_receiver = Some(old_slot);
                     self.need_advertise_ek = true;
                 }
@@ -709,7 +710,10 @@ impl HybridRatchet {
             self.rx_active.chain_key.as_bytes(),
             &[&next_epoch.to_be_bytes(), mix_secret.as_bytes()],
         );
-        let prev = std::mem::replace(&mut self.rx_active, ContentRxEpoch::new(next_epoch, next_key));
+        let prev = std::mem::replace(
+            &mut self.rx_active,
+            ContentRxEpoch::new(next_epoch, next_key),
+        );
         if self.rx_history.len() == MAX_HISTORY_EPOCHS {
             let _ = self.rx_history.pop_front();
         }
@@ -753,12 +757,7 @@ fn ratchet_chain_step(
     (msg_key, next_chain)
 }
 
-fn derive_hybrid_mix(
-    dh_ss: &[u8],
-    pq_ss: &[u8],
-    ek_id: u32,
-    target_epoch: u32,
-) -> SecretBytes32 {
+fn derive_hybrid_mix(dh_ss: &[u8], pq_ss: &[u8], ek_id: u32, target_epoch: u32) -> SecretBytes32 {
     let mut combined = Vec::with_capacity(dh_ss.len() + pq_ss.len());
     combined.extend_from_slice(dh_ss);
     combined.extend_from_slice(pq_ss);
@@ -791,7 +790,10 @@ mod tests {
         assert_eq!(encoded.len(), PAIRING_INVITE_BYTES);
 
         let decoded = PairingInvite::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded.root_secret.as_bytes(), invite.root_secret.as_bytes());
+        assert_eq!(
+            decoded.root_secret.as_bytes(),
+            invite.root_secret.as_bytes()
+        );
         assert_eq!(decoded.initiator_x25519_pk, invite.initiator_x25519_pk);
         assert_eq!(decoded.initiator_mlkem768_ek, invite.initiator_mlkem768_ek);
 
@@ -838,9 +840,7 @@ mod tests {
             let msg_b = format!("bob-round-{round}");
             let sb = bob.encrypt_message(msg_b.as_bytes(), 1000 + round).unwrap();
             assert_eq!(sb.bytes.len(), cfg.envelope_bytes());
-            let db = alice
-                .decrypt_message(sb.epoch, sb.seq, &sb.bytes)
-                .unwrap();
+            let db = alice.decrypt_message(sb.epoch, sb.seq, &sb.bytes).unwrap();
             assert_eq!(db.plaintext, msg_b.as_bytes());
 
             let msg_a = format!("alice-round-{round}");
@@ -848,9 +848,7 @@ mod tests {
                 .encrypt_message(msg_a.as_bytes(), 2000 + round)
                 .unwrap();
             assert_eq!(sa.bytes.len(), cfg.envelope_bytes());
-            let da = bob
-                .decrypt_message(sa.epoch, sa.seq, &sa.bytes)
-                .unwrap();
+            let da = bob.decrypt_message(sa.epoch, sa.seq, &sa.bytes).unwrap();
             assert_eq!(da.plaintext, msg_a.as_bytes());
         }
 

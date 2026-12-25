@@ -120,14 +120,16 @@ pub fn shred_envelope(
     let shamir_shares = shamir::split_secret(&k_msg, cfg)?;
 
     // 3. Reed-Solomon (k, n - k) encode the masked envelope into k data + (n - k) parity chunks.
-    let original_chunks: Vec<&[u8]> = masked_envelope.chunks_exact(RS_CHUNK_BYTES).collect();
-    if original_chunks.len() != k {
+    let (chunk_arrays, remainder) = masked_envelope.as_chunks::<RS_CHUNK_BYTES>();
+    if !remainder.is_empty() || chunk_arrays.len() != k {
         masked_envelope.zeroize();
-        return Err(CoreError::CryptoFailure("envelope chunk partition mismatch"));
+        return Err(CoreError::CryptoFailure(
+            "envelope chunk partition mismatch",
+        ));
     }
-    let recovery_chunks =
-        reed_solomon_simd::encode(k, n - k, original_chunks.iter().copied())
-            .map_err(|_| CoreError::CryptoFailure("reed-solomon encoding failed"))?;
+    let original_chunks: Vec<&[u8]> = chunk_arrays.iter().map(|c| c.as_slice()).collect();
+    let recovery_chunks = reed_solomon_simd::encode(k, n - k, original_chunks.iter().copied())
+        .map_err(|_| CoreError::CryptoFailure("reed-solomon encoding failed"))?;
 
     // 4. Assemble and AEAD-seal each 806-byte shard plaintext into an exact 846-byte wire blob.
     let envelope_len_u16 = u16::try_from(expected_len)
@@ -324,17 +326,18 @@ pub fn reconstruct_envelope(
     let mut masked_envelope = vec![0u8; expected_cfg.envelope_bytes()];
     if originals_for_rs.len() == k {
         for (idx, maybe_chunk) in original_map.iter().enumerate() {
-            let chunk = maybe_chunk
-                .ok_or(CoreError::CryptoFailure("missing original shard during assembly"))?;
+            let chunk = maybe_chunk.ok_or(CoreError::CryptoFailure(
+                "missing original shard during assembly",
+            ))?;
             let start = idx * RS_CHUNK_BYTES;
             masked_envelope[start..start + RS_CHUNK_BYTES].copy_from_slice(chunk);
         }
     } else {
         let restored = reed_solomon_simd::decode(k, n - k, originals_for_rs, recoveries_for_rs)
             .map_err(|_| CoreError::CryptoFailure("reed-solomon decoding failed"))?;
-        for idx in 0..k {
+        for (idx, maybe_chunk) in original_map.iter().enumerate().take(k) {
             let start = idx * RS_CHUNK_BYTES;
-            if let Some(chunk) = original_map[idx] {
+            if let Some(chunk) = maybe_chunk {
                 masked_envelope[start..start + RS_CHUNK_BYTES].copy_from_slice(chunk);
             } else if let Some(chunk) = restored.get(&idx) {
                 if chunk.len() != RS_CHUNK_BYTES {
@@ -358,8 +361,7 @@ pub fn reconstruct_envelope(
     }
 
     // Reconstruct the one-time mask key `k_msg` via constant-time Shamir interpolation.
-    let shamir_shares: Vec<ShamirShare> =
-        selected.iter().map(|s| s.shamir_share.clone()).collect();
+    let shamir_shares: Vec<ShamirShare> = selected.iter().map(|s| s.shamir_share.clone()).collect();
     let k_msg = shamir::combine_shares(&shamir_shares, expected_cfg.threshold_k())?;
     let envelope = apply_envelope_mask(&masked_envelope, &k_msg);
     masked_envelope.zeroize();
@@ -383,11 +385,7 @@ fn apply_envelope_mask(input: &[u8], k_msg: &SecretBytes32) -> Vec<u8> {
     let mut xof = hasher.finalize_xof();
     let mut mask = vec![0u8; input.len()];
     xof.fill(&mut mask);
-    let out: Vec<u8> = input
-        .iter()
-        .zip(mask.iter())
-        .map(|(a, b)| a ^ b)
-        .collect();
+    let out: Vec<u8> = input.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
     mask.zeroize();
     hasher.reset();
     out

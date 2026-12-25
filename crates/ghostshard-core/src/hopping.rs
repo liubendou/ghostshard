@@ -7,6 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::erasure::ShardSealContext;
 use crate::error::CoreError;
 use crate::kdf::{derive_key32, derive_public32};
+use crate::substrate::EphemeralWriteAuth;
 use crate::types::{PeerRole, SecretBytes32, ShardCoordinate, ThresholdConfig};
 
 /// Default lookahead probe window for skipped/lost messages without clock sync.
@@ -62,6 +63,17 @@ impl ShardTarget {
     /// Returns whether this target carries private Ed25519 signing material (TX only).
     pub const fn can_sign(&self) -> bool {
         self.ephemeral_signing_seed.is_some()
+    }
+
+    /// Creates an opaque `EphemeralWriteAuth` handle for passing to a `SubstrateAdapter`.
+    pub fn to_write_auth(&self) -> Result<EphemeralWriteAuth, CoreError> {
+        let seed = self
+            .ephemeral_signing_seed
+            .as_ref()
+            .ok_or(CoreError::InvalidParameters(
+                "cannot create write auth from a receive-only shard target",
+            ))?;
+        Ok(EphemeralWriteAuth::from_seed(seed.clone()))
     }
 
     /// Signs `message` with this coordinate's one-time Ed25519 signing key.
@@ -415,8 +427,12 @@ mod tests {
         let cfg = ThresholdConfig::default();
 
         let mut alice_tx = CoordinateTxChain::from_root(&root, PeerRole::Initiator, cfg);
-        let bob_rx =
-            CoordinateRxTracker::from_root(&root, PeerRole::Responder, cfg, DEFAULT_LOOKAHEAD_WINDOW);
+        let bob_rx = CoordinateRxTracker::from_root(
+            &root,
+            PeerRole::Responder,
+            cfg,
+            DEFAULT_LOOKAHEAD_WINDOW,
+        );
         let mut bob_tx = CoordinateTxChain::from_root(&root, PeerRole::Responder, cfg);
 
         let (a_epoch, a_seq, a_targets) = alice_tx.next_message_targets();
@@ -457,8 +473,12 @@ mod tests {
     fn sliding_window_handles_7_lost_messages_late_arrival_and_rejects_replays() {
         let root = SecretBytes32::from_bytes([0xA1; 32]);
         let cfg = ThresholdConfig::default();
-        let mut rx =
-            CoordinateRxTracker::from_root(&root, PeerRole::Responder, cfg, DEFAULT_LOOKAHEAD_WINDOW);
+        let mut rx = CoordinateRxTracker::from_root(
+            &root,
+            PeerRole::Responder,
+            cfg,
+            DEFAULT_LOOKAHEAD_WINDOW,
+        );
 
         let initial_slots = rx.active_probe_slots();
         assert!(initial_slots.contains(&(0, 0)));
@@ -485,8 +505,12 @@ mod tests {
         let root = SecretBytes32::from_bytes([0x33; 32]);
         let cfg = ThresholdConfig::default();
         let mut tx = CoordinateTxChain::from_root(&root, PeerRole::Initiator, cfg);
-        let mut rx =
-            CoordinateRxTracker::from_root(&root, PeerRole::Responder, cfg, DEFAULT_LOOKAHEAD_WINDOW);
+        let mut rx = CoordinateRxTracker::from_root(
+            &root,
+            PeerRole::Responder,
+            cfg,
+            DEFAULT_LOOKAHEAD_WINDOW,
+        );
 
         let (_, _, epoch0_targets) = tx.next_message_targets();
         let mix = SecretBytes32::from_bytes([0x99; 32]);

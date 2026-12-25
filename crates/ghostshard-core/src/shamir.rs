@@ -38,7 +38,7 @@ pub fn split_secret(
     for idx in 0..n {
         let x = (idx as u8) + 1;
         let mut y = [0u8; 32];
-        for byte_pos in 0..32 {
+        for (byte_pos, y_slot) in y.iter_mut().enumerate() {
             // Evaluate f(x) = c_0 + c_1*x + ... + c_{k-1}*x^{k-1} via Horner's method.
             let lane_offset = byte_pos * (k - 1);
             let mut acc = 0u8;
@@ -46,7 +46,7 @@ pub fn split_secret(
                 acc = gf_mul(acc, x) ^ coeffs[lane_offset + deg];
             }
             acc = gf_mul(acc, x) ^ secret.as_bytes()[byte_pos];
-            y[byte_pos] = acc;
+            *y_slot = acc;
         }
         shares.push(ShamirShare { x, y });
     }
@@ -56,10 +56,7 @@ pub fn split_secret(
 }
 
 /// Reconstructs the 32-byte secret from at least `k` distinct shares via Lagrange interpolation at `x = 0`.
-pub fn combine_shares(
-    shares: &[ShamirShare],
-    threshold_k: u8,
-) -> Result<SecretBytes32, CoreError> {
+pub fn combine_shares(shares: &[ShamirShare], threshold_k: u8) -> Result<SecretBytes32, CoreError> {
     if threshold_k < MIN_THRESHOLD_K {
         return Err(CoreError::InvalidParameters("threshold k must be >= 2"));
     }
