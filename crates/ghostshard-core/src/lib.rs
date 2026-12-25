@@ -16,6 +16,8 @@ pub mod error;
 pub mod hopping;
 /// Domain-separated BLAKE3 key derivation helpers.
 pub mod kdf;
+/// Hybrid X25519 + FIPS 203 ML-KEM-768 bidirectional content ratchet and pairing.
+pub mod ratchet;
 /// Constant-time GF(256) Shamir `(k, n)` threshold secret sharing.
 pub mod shamir;
 /// Protocol constants, branded newtypes, threshold configuration, and sanitized telemetry events.
