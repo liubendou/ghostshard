@@ -36,6 +36,8 @@ const FLAG_ADVERTISE_EK: u8 = 0x02;
 
 const DOMAIN_INIT_I2R_CONTENT: &str = "ghostshard.v1.init.i2r.content";
 const DOMAIN_INIT_R2I_CONTENT: &str = "ghostshard.v1.init.r2i.content";
+const DOMAIN_EPOCH_CHAIN_INIT: &str = "ghostshard.v1.epoch.chain_init";
+const DOMAIN_EPOCH_NEXT_SEED: &str = "ghostshard.v1.epoch.next_seed";
 const DOMAIN_RATCHET_HYBRID_MIX: &str = "ghostshard.v1.ratchet.hybrid_mix";
 const DOMAIN_CONTENT_ADVANCE: &str = "ghostshard.v1.content.advance_epoch";
 const DOMAIN_MSG_KEY: &str = "ghostshard.v1.msg.key";
@@ -215,10 +217,13 @@ pub(crate) struct PeerReceiverSnapshot {
 pub(crate) struct PendingUpgradeSnapshot {
     target_epoch: u32,
     mix_secret: [u8; 32],
+    #[serde(default)]
+    stale_ack_strikes: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct ContentTxSnapshot {
+    next_epoch_seed: [u8; 32],
     chain_key: [u8; 32],
     epoch: u32,
     next_seq: u64,
@@ -227,6 +232,7 @@ pub(crate) struct ContentTxSnapshot {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ContentRxEpochSnapshot {
     epoch: u32,
+    next_epoch_seed: [u8; 32],
     chain_key: [u8; 32],
     next_chain_seq: u64,
     skipped_keys: Vec<(u64, [u8; 32])>,
@@ -257,10 +263,14 @@ struct PeerReceiverKey {
 struct PendingTxUpgrade {
     target_epoch: u32,
     mix_secret: SecretBytes32,
+    stale_ack_strikes: u8,
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct ContentTxChain {
+    /// One-way domain-separated seed strictly for advancing to `epoch + 1` on PQ mix;
+    /// cryptographically independent of `chain_key`, preserving strict per-message forward secrecy.
+    next_epoch_seed: SecretBytes32,
     chain_key: SecretBytes32,
     epoch: u32,
     next_seq: u64,
@@ -272,8 +282,11 @@ impl ContentTxChain {
             PeerRole::Initiator => DOMAIN_INIT_I2R_CONTENT,
             PeerRole::Responder => DOMAIN_INIT_R2I_CONTENT,
         };
+        let epoch_root = derive_key32(domain, root_secret.as_bytes(), &[]);
+        let (chain_key, next_epoch_seed) = split_epoch_root(&epoch_root, 0);
         Self {
-            chain_key: derive_key32(domain, root_secret.as_bytes(), &[]),
+            next_epoch_seed,
+            chain_key,
             epoch: 0,
             next_seq: 0,
         }
@@ -290,11 +303,14 @@ impl ContentTxChain {
 
     fn advance_epoch(&mut self, mix_secret: &SecretBytes32) {
         let next_epoch = self.epoch.saturating_add(1);
-        self.chain_key = derive_key32(
+        let next_root = derive_key32(
             DOMAIN_CONTENT_ADVANCE,
-            self.chain_key.as_bytes(),
+            self.next_epoch_seed.as_bytes(),
             &[&next_epoch.to_be_bytes(), mix_secret.as_bytes()],
         );
+        let (next_chain, next_seed) = split_epoch_root(&next_root, next_epoch);
+        self.next_epoch_seed = next_seed;
+        self.chain_key = next_chain;
         self.epoch = next_epoch;
         self.next_seq = 0;
     }
@@ -302,15 +318,18 @@ impl ContentTxChain {
 
 struct ContentRxEpoch {
     epoch: u32,
+    next_epoch_seed: SecretBytes32,
     chain_key: SecretBytes32,
     next_chain_seq: u64,
     skipped_keys: BTreeMap<u64, SecretBytes32>,
 }
 
 impl ContentRxEpoch {
-    fn new(epoch: u32, chain_key: SecretBytes32) -> Self {
+    fn from_epoch_root(epoch: u32, epoch_root: &SecretBytes32) -> Self {
+        let (chain_key, next_epoch_seed) = split_epoch_root(epoch_root, epoch);
         Self {
             epoch,
+            next_epoch_seed,
             chain_key,
             next_chain_seq: 0,
             skipped_keys: BTreeMap::new(),
@@ -430,13 +449,13 @@ impl HybridRatchet {
             PeerRole::Initiator => DOMAIN_INIT_I2R_CONTENT,
             PeerRole::Responder => DOMAIN_INIT_R2I_CONTENT,
         };
-        let rx_chain_key = derive_key32(rx_domain, root_secret.as_bytes(), &[]);
+        let rx_root = derive_key32(rx_domain, root_secret.as_bytes(), &[]);
         Self {
             role,
             config,
             root_secret,
             tx,
-            rx_active: ContentRxEpoch::new(0, rx_chain_key),
+            rx_active: ContentRxEpoch::from_epoch_root(0, &rx_root),
             rx_history: VecDeque::with_capacity(MAX_HISTORY_EPOCHS),
             my_receiver,
             prev_receiver: None,
@@ -538,6 +557,7 @@ impl HybridRatchet {
                     self.pending_tx_upgrade = Some(PendingTxUpgrade {
                         target_epoch: self.tx.epoch.saturating_add(1),
                         mix_secret,
+                        stale_ack_strikes: 0,
                     });
                     self.last_kem_peer_ek_id = Some(peer.ek_id);
                     self.last_sent_was_kem = true;
@@ -691,13 +711,28 @@ impl HybridRatchet {
             .to_vec();
 
         // 1. Check if the peer confirmed our pending TX hybrid PQ epoch upgrade.
+        //    If the peer keeps replying with a stale `ack_peer_epoch` twice, our KEM packet was
+        //    likely dropped in transit — clear pending state to self-heal and re-encapsulate!
         let mut advance_tx_coord_mix = None;
-        if let Some(pending) = &self.pending_tx_upgrade
-            && ack_peer_epoch >= pending.target_epoch
-            && let Some(pending) = self.pending_tx_upgrade.take()
-        {
-            self.tx.advance_epoch(&pending.mix_secret);
-            advance_tx_coord_mix = Some(pending.mix_secret);
+        if let Some(pending) = &mut self.pending_tx_upgrade {
+            if ack_peer_epoch >= pending.target_epoch {
+                if let Some(done) = self.pending_tx_upgrade.take() {
+                    self.tx.advance_epoch(&done.mix_secret);
+                    advance_tx_coord_mix = Some(done.mix_secret);
+                }
+            } else {
+                pending.stale_ack_strikes = pending.stale_ack_strikes.saturating_add(1);
+                if pending.stale_ack_strikes >= 2 {
+                    self.pending_tx_upgrade = None;
+                    self.last_kem_peer_ek_id = None;
+                }
+            }
+        }
+
+        // If peer is still sending on an older epoch than our active RX epoch, our previous ACK
+        // and fresh ML-KEM EK advertisement may have been lost; re-advertise our current EK.
+        if sender_epoch < self.rx_active.epoch {
+            self.need_advertise_ek = true;
         }
 
         // 2. Process any hybrid PQ extension carried by this authenticated message.
@@ -789,15 +824,17 @@ impl HybridRatchet {
 
     fn advance_rx_epoch(&mut self, mix_secret: &SecretBytes32) {
         let next_epoch = self.rx_active.epoch.saturating_add(1);
-        let next_key = derive_key32(
+        let next_root = derive_key32(
             DOMAIN_CONTENT_ADVANCE,
-            self.rx_active.chain_key.as_bytes(),
+            self.rx_active.next_epoch_seed.as_bytes(),
             &[&next_epoch.to_be_bytes(), mix_secret.as_bytes()],
         );
-        let prev = std::mem::replace(
+        let mut prev = std::mem::replace(
             &mut self.rx_active,
-            ContentRxEpoch::new(next_epoch, next_key),
+            ContentRxEpoch::from_epoch_root(next_epoch, &next_root),
         );
+        // Historical epochs will never advance again; wipe their forward epoch seed immediately.
+        prev.next_epoch_seed = SecretBytes32::from_bytes([0u8; 32]);
         if self.rx_history.len() == MAX_HISTORY_EPOCHS {
             let _ = self.rx_history.pop_front();
         }
@@ -807,6 +844,7 @@ impl HybridRatchet {
     pub(crate) fn export_snapshot(&self) -> HybridRatchetSnapshot {
         let rx_snap = |e: &ContentRxEpoch| ContentRxEpochSnapshot {
             epoch: e.epoch,
+            next_epoch_seed: *e.next_epoch_seed.as_bytes(),
             chain_key: *e.chain_key.as_bytes(),
             next_chain_seq: e.next_chain_seq,
             skipped_keys: e
@@ -819,6 +857,7 @@ impl HybridRatchet {
             role: self.role,
             root_secret: *self.root_secret.as_bytes(),
             tx: ContentTxSnapshot {
+                next_epoch_seed: *self.tx.next_epoch_seed.as_bytes(),
                 chain_key: *self.tx.chain_key.as_bytes(),
                 epoch: self.tx.epoch,
                 next_seq: self.tx.next_seq,
@@ -842,6 +881,7 @@ impl HybridRatchet {
                 .map(|p| PendingUpgradeSnapshot {
                     target_epoch: p.target_epoch,
                     mix_secret: *p.mix_secret.as_bytes(),
+                    stale_ack_strikes: p.stale_ack_strikes,
                 }),
             need_advertise_ek: self.need_advertise_ek,
             last_sent_was_kem: self.last_sent_was_kem,
@@ -854,6 +894,7 @@ impl HybridRatchet {
     ) -> Result<Self, CoreError> {
         let restore_rx = |s: ContentRxEpochSnapshot| ContentRxEpoch {
             epoch: s.epoch,
+            next_epoch_seed: SecretBytes32::from_bytes(s.next_epoch_seed),
             chain_key: SecretBytes32::from_bytes(s.chain_key),
             next_chain_seq: s.next_chain_seq,
             skipped_keys: s
@@ -894,6 +935,7 @@ impl HybridRatchet {
             config,
             root_secret: SecretBytes32::from_bytes(snap.root_secret),
             tx: ContentTxChain {
+                next_epoch_seed: SecretBytes32::from_bytes(snap.tx.next_epoch_seed),
                 chain_key: SecretBytes32::from_bytes(snap.tx.chain_key),
                 epoch: snap.tx.epoch,
                 next_seq: snap.tx.next_seq,
@@ -907,6 +949,7 @@ impl HybridRatchet {
             pending_tx_upgrade: snap.pending_tx_upgrade.as_ref().map(|p| PendingTxUpgrade {
                 target_epoch: p.target_epoch,
                 mix_secret: SecretBytes32::from_bytes(p.mix_secret),
+                stale_ack_strikes: p.stale_ack_strikes,
             }),
             need_advertise_ek: snap.need_advertise_ek,
             last_sent_was_kem: snap.last_sent_was_kem,
@@ -936,6 +979,13 @@ fn parse_mlkem_ek(bytes: &[u8]) -> Result<EncapsulationKey<MlKem768>, CoreError>
         .map_err(|_| CoreError::InvalidPairingBundle("malformed ml-kem-768 key array"))?;
     EncapsulationKey::<MlKem768>::new(&arr)
         .map_err(|_| CoreError::InvalidPairingBundle("ml-kem-768 encapsulation key failed check"))
+}
+
+fn split_epoch_root(epoch_root: &SecretBytes32, epoch: u32) -> (SecretBytes32, SecretBytes32) {
+    let ep = epoch.to_be_bytes();
+    let chain_init = derive_key32(DOMAIN_EPOCH_CHAIN_INIT, epoch_root.as_bytes(), &[&ep]);
+    let next_seed = derive_key32(DOMAIN_EPOCH_NEXT_SEED, epoch_root.as_bytes(), &[&ep]);
+    (chain_init, next_seed)
 }
 
 fn ratchet_chain_step(

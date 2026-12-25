@@ -186,3 +186,88 @@ async fn early_termination_stops_probing_slow_carrier_once_fast_carrier_reaches_
         poll.latency_ms
     );
 }
+
+#[tokio::test]
+async fn single_carrier_blackout_plus_drop_and_poison_never_deadlocks() {
+    let sim_a = Arc::new(MemoryFaultySubstrate::new(
+        SubstrateId::from_static("sim-bt-dht"),
+        FaultProfile {
+            offline: true,
+            drop_rate: 0.20,
+            poison_rate: 0.40,
+            seed: 0xA11C_E001,
+            ..Default::default()
+        },
+    ));
+    let sim_b = Arc::new(MemoryFaultySubstrate::new(
+        SubstrateId::from_static("sim-blind-relay"),
+        FaultProfile {
+            offline: false,
+            drop_rate: 0.20,
+            poison_rate: 0.40,
+            seed: 0xB0B0_0002,
+            ..Default::default()
+        },
+    ));
+    let rcfg = RouterConfig {
+        put_timeout: Duration::from_secs(2),
+        get_timeout: Duration::from_secs(2),
+        post_quorum_grace: Duration::from_millis(50),
+        placement: PlacementStrategy::BalancedHeterogeneous,
+    };
+    let router = ShardRouter::new(vec![sim_a, sim_b], rcfg).unwrap();
+    let cfg = ThresholdConfig::default();
+    let (mut alice, invite) = Session::new_initiator(cfg).unwrap();
+    let mut bob = Session::from_invite(&invite, cfg).unwrap();
+
+    let mut delivered = 0usize;
+    let mut quorum_fails = 0usize;
+    for r in 0..10u64 {
+        let mb = format!("bob-{r}");
+        match router.send_message(&mut bob, mb.as_bytes(), 1000 + r).await {
+            Ok(_) => {
+                for _ in 0..3 {
+                    let p = router.poll_receive(&mut alice).await.unwrap();
+                    if p.delivered_messages
+                        .iter()
+                        .any(|m| m.plaintext == mb.as_bytes())
+                    {
+                        delivered += 1;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                quorum_fails += 1;
+            }
+        }
+
+        let ma = format!("alice-{r}");
+        match router
+            .send_message(&mut alice, ma.as_bytes(), 2000 + r)
+            .await
+        {
+            Ok(_) => {
+                for _ in 0..3 {
+                    let p = router.poll_receive(&mut bob).await.unwrap();
+                    if p.delivered_messages
+                        .iter()
+                        .any(|m| m.plaintext == ma.as_bytes())
+                    {
+                        delivered += 1;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                quorum_fails += 1;
+            }
+        }
+    }
+    assert_eq!(delivered + quorum_fails, 20);
+    assert!(
+        delivered >= 16,
+        "expected >=16/20 delivered, got {delivered}"
+    );
+    assert!(alice.tx_epoch() >= 1 && bob.tx_epoch() >= 1);
+}

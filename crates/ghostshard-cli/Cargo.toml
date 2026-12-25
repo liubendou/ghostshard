@@ -1,0 +1,27 @@
+[package]
+name = "ghostshard-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-server GhostShard command-line client, live carrier health prober, and multi-round benchmark tool."
+
+[[bin]]
+name = "ghostshard"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ghostshard-core = { path = "../ghostshard-core" }
+ghostshard-substrates = { path = "../ghostshard-substrates" }
+hex = "0.4.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

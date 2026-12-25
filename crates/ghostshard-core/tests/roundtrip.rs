@@ -132,3 +132,56 @@ fn consecutive_5_dropped_messages_and_out_of_order_delivery_self_heal_without_cl
         .unwrap();
     assert_eq!(rec2.plaintext, b"burst-2");
 }
+
+#[test]
+fn dropped_pq_kem_and_dropped_ek_advertise_messages_self_heal_and_still_advance_epochs() {
+    let cfg = ThresholdConfig::default();
+    let (mut alice, invite) = Session::new_initiator(cfg).unwrap();
+    let mut bob = Session::from_invite(&invite, cfg).unwrap();
+
+    // 1. Bob's very first message carries ML-KEM-768 CT -> PERMANENTLY DROPPED on network!
+    let lost_kem = bob.seal_message(b"lost-kem-ct", 100).unwrap();
+    assert!(lost_kem.carried_pq_ratchet);
+
+    // 2. Subsequent turns continue smoothly and self-heal PQ ratchet!
+    for round in 0..6u64 {
+        let out_b = bob
+            .seal_message(format!("b-{round}").as_bytes(), 200 + round)
+            .unwrap();
+        let rec_b = deliver_subset(&mut alice, &out_b, &[0, 4, 8])
+            .unwrap_or_else(|e| {
+                panic!(
+                    "round={round} B->A failed: {e:?} | out_b=({},{}) | alice_rx=({},{}) | bob_tx=({},{})",
+                    out_b.epoch,
+                    out_b.seq,
+                    alice.rx_epoch(),
+                    alice.summary().rx_next_expected_seq,
+                    bob.tx_epoch(),
+                    bob.summary().tx_next_seq
+                )
+            })
+            .unwrap();
+        assert_eq!(rec_b.plaintext, format!("b-{round}").as_bytes());
+
+        let out_a = alice
+            .seal_message(format!("a-{round}").as_bytes(), 300 + round)
+            .unwrap();
+        // Also drop Alice's reply on round 2 (carrying ACK + AdvertiseEk)!
+        if round == 2 {
+            continue;
+        }
+        let rec_a = deliver_subset(&mut bob, &out_a, &[1, 5, 7])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_a.plaintext, format!("a-{round}").as_bytes());
+    }
+
+    assert!(
+        bob.tx_epoch() >= 1,
+        "bob should self-heal and advance PQ epoch"
+    );
+    assert!(
+        alice.tx_epoch() >= 1,
+        "alice should self-heal and advance PQ epoch"
+    );
+}

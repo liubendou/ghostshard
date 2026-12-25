@@ -360,23 +360,26 @@ impl CoordinateRxTracker {
     }
 
     /// Returns `(epoch, seq)` slots that the receiver should probe across substrates.
+    ///
+    /// Places the active epoch's immediate `next_expected_seq` first so normal in-order chat hits
+    /// Stage-1 early termination in a single probe even if older skipped holes remain open.
     pub fn active_probe_slots(&self) -> Vec<(u32, u64)> {
         let mut slots = Vec::new();
-        for &seq in &self.active.skipped_seqs {
-            slots.push((self.active.epoch, seq));
-        }
         for offset in 0..self.lookahead_window {
             slots.push((
                 self.active.epoch,
                 self.active.next_expected_seq.saturating_add(offset),
             ));
         }
+        for &seq in &self.active.skipped_seqs {
+            slots.push((self.active.epoch, seq));
+        }
         for old in &self.history {
+            for offset in 0..4u64 {
+                slots.push((old.epoch, old.next_expected_seq.saturating_add(offset)));
+            }
             for &seq in &old.skipped_seqs {
                 slots.push((old.epoch, seq));
-            }
-            for offset in 0..2u64 {
-                slots.push((old.epoch, old.next_expected_seq.saturating_add(offset)));
             }
         }
         slots
