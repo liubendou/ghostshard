@@ -15,7 +15,6 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.89"
 repository = "https://github.com/liubendou/ghostshard"
-homepage = "https://github.com/liubendou/ghostshard"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
