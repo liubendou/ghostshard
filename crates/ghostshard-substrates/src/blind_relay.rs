@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -11,12 +13,13 @@ use ghostshard_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use crate::proxy::{connect_tcp_through_env_proxy, parse_endpoint_url};
 
 /// NIP-78 parameterized replaceable event kind used for overwrite-immune blind shard drops.
 pub const BLIND_RELAY_EVENT_KIND: u16 = 30078;
@@ -24,6 +27,7 @@ pub const BLIND_RELAY_EVENT_KIND: u16 = 30078;
 const RENDEZVOUS_DOMAIN: &str = "ghostshard.v1.blind_relay.rank";
 const FIRST_HIT_SETTLE_GRACE: Duration = Duration::from_millis(300);
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const RELAY_DEMOTION_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Configuration for [`BlindRelayPoolAdapter`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,9 +61,18 @@ impl Default for BlindRelayConfig {
 /// Every shard write uses a fresh disposable BIP-340 Schnorr keypair (`kind: 30078`, `#d` tag set to
 /// the one-time hopping coordinate hex) so no static identity appears on any relay and strangers
 /// cannot overwrite honest shards via `d`-tag collision. Supports two-tier deterministic rendezvous
-/// failover and standard `HTTPS_PROXY`/`HTTP_PROXY` (`HTTP CONNECT`) traversal.
+#[derive(Default)]
+struct RelayHealthEntry {
+    consecutive_failures: u32,
+    demoted_until: Option<Instant>,
+}
+
+type RelayHealthMap = Arc<RwLock<HashMap<String, RelayHealthEntry>>>;
+
+/// failover, dynamic health demotion, and SOCKS5/Tor + HTTP CONNECT proxy traversal.
 pub struct BlindRelayPoolAdapter {
     config: BlindRelayConfig,
+    health: RelayHealthMap,
 }
 
 impl BlindRelayPoolAdapter {
@@ -74,24 +87,35 @@ impl BlindRelayPoolAdapter {
         // Inner GhostShard payloads already enforce FIPS 203 ML-KEM-768 + X25519 end-to-end.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            health: Arc::new(RwLock::new(HashMap::new())),
+        })
     }
 
-    /// Deterministically ranks all configured relays via BLAKE3 rendezvous hashing.
+    /// Deterministically ranks all configured relays via BLAKE3 rendezvous hashing, automatically
+    /// demoting relays currently in failure cooldown behind healthy relays.
     pub fn rank_relays(&self, route_seed: &[u8; 32]) -> Vec<String> {
-        let mut ranked: Vec<([u8; 32], &String)> = self
+        let now = Instant::now();
+        let health_guard = self.health.read().ok();
+        let mut ranked: Vec<(u8, [u8; 32], &String)> = self
             .config
             .relay_urls
             .iter()
             .map(|url| {
+                let demoted = health_guard
+                    .as_ref()
+                    .and_then(|map| map.get(url))
+                    .and_then(|h| h.demoted_until)
+                    .is_some_and(|until| until > now);
                 let mut hasher = blake3::Hasher::new_derive_key(RENDEZVOUS_DOMAIN);
                 hasher.update(route_seed);
                 hasher.update(url.as_bytes());
-                (*hasher.finalize().as_bytes(), url)
+                (u8::from(demoted), *hasher.finalize().as_bytes(), url)
             })
             .collect();
-        ranked.sort_by_key(|a| a.0);
-        ranked.into_iter().map(|(_, url)| url.clone()).collect()
+        ranked.sort_by_key(|a| (a.0, a.1));
+        ranked.into_iter().map(|(_, _, url)| url.clone()).collect()
     }
 
     /// Deterministically picks up to `fanout_per_shard` primary relays via BLAKE3 rendezvous hashing.
@@ -137,13 +161,25 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
         let fallback_end = (fanout * 2).min(ranked.len());
         let fallback = &ranked[fanout..fallback_end];
 
-        let (mut replicas_confirmed, mut last_err) =
-            publish_batch(primary, &event_id, &event_frame, self.config.io_timeout).await;
+        let (mut replicas_confirmed, mut last_err) = publish_batch(
+            primary,
+            &event_id,
+            &event_frame,
+            self.config.io_timeout,
+            &self.health,
+        )
+        .await;
 
         // Tier-2 automatic failover if all primary relays failed or were temporarily down.
         if replicas_confirmed == 0 && !fallback.is_empty() {
-            let (fb_ok, fb_err) =
-                publish_batch(fallback, &event_id, &event_frame, self.config.io_timeout).await;
+            let (fb_ok, fb_err) = publish_batch(
+                fallback,
+                &event_id,
+                &event_frame,
+                self.config.io_timeout,
+                &self.health,
+            )
+            .await;
             replicas_confirmed += fb_ok;
             if fb_err.is_some() {
                 last_err = fb_err;
@@ -180,6 +216,7 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
             self.config.max_candidates,
             self.config.io_timeout,
             self.id(),
+            &self.health,
         )
         .await;
 
@@ -192,6 +229,7 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
                 self.config.max_candidates,
                 self.config.io_timeout,
                 self.id(),
+                &self.health,
             )
             .await;
             any_reachable |= fb_reachable;
@@ -217,26 +255,51 @@ impl SubstrateAdapter for BlindRelayPoolAdapter {
     }
 }
 
+fn record_relay_outcome(health: &RelayHealthMap, url: &str, ok: bool) {
+    if let Ok(mut guard) = health.write() {
+        let entry = guard.entry(url.to_string()).or_default();
+        if ok {
+            entry.consecutive_failures = 0;
+            entry.demoted_until = None;
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if entry.consecutive_failures >= 2 {
+                entry.demoted_until = Some(Instant::now() + RELAY_DEMOTION_COOLDOWN);
+            }
+        }
+    }
+}
+
 async fn publish_batch(
     urls: &[String],
     event_id: &str,
     event_frame: &str,
     io_timeout: Duration,
+    health: &RelayHealthMap,
 ) -> (u32, Option<SubstrateError>) {
-    let mut join_set: JoinSet<Result<(), SubstrateError>> = JoinSet::new();
+    let mut join_set: JoinSet<(String, Result<(), SubstrateError>)> = JoinSet::new();
     for url in urls {
         let u = url.clone();
         let ev_id = event_id.to_string();
         let frame = event_frame.to_string();
-        join_set.spawn(async move { publish_event_to_relay(&u, &ev_id, &frame, io_timeout).await });
+        join_set.spawn(async move {
+            let res = publish_event_to_relay(&u, &ev_id, &frame, io_timeout).await;
+            (u, res)
+        });
     }
 
     let mut replicas_confirmed = 0u32;
     let mut last_err = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(Ok(())) => replicas_confirmed += 1,
-            Ok(Err(err)) => last_err = Some(err),
+            Ok((u, Ok(()))) => {
+                record_relay_outcome(health, &u, true);
+                replicas_confirmed += 1;
+            }
+            Ok((u, Err(err))) => {
+                record_relay_outcome(health, &u, false);
+                last_err = Some(err);
+            }
             Err(_) => {
                 last_err = Some(SubstrateError::TransportUnavailable(
                     "relay publish task aborted".into(),
@@ -254,15 +317,18 @@ async fn query_batch(
     max_candidates: usize,
     io_timeout: Duration,
     substrate_id: SubstrateId,
+    health: &RelayHealthMap,
 ) -> (Vec<FetchedShard>, bool, Option<SubstrateError>) {
-    let mut join_set: JoinSet<Result<Vec<FetchedShard>, SubstrateError>> = JoinSet::new();
+    let mut join_set: JoinSet<(String, Result<Vec<FetchedShard>, SubstrateError>)> = JoinSet::new();
     for url in urls {
         let u = url.clone();
         let coord = coord_hex.to_string();
         let author = author_hex.to_string();
         let sid = substrate_id.clone();
         join_set.spawn(async move {
-            query_relay_for_coord(&u, &coord, &author, max_candidates, io_timeout, sid).await
+            let res =
+                query_relay_for_coord(&u, &coord, &author, max_candidates, io_timeout, sid).await;
+            (u, res)
         });
     }
 
@@ -272,7 +338,8 @@ async fn query_batch(
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(Ok(items)) => {
+            Ok((u, Ok(items))) => {
+                record_relay_outcome(health, &u, true);
                 any_reachable = true;
                 for item in items {
                     if !all_blobs.iter().any(|existing| existing.blob == item.blob) {
@@ -280,7 +347,10 @@ async fn query_batch(
                     }
                 }
             }
-            Ok(Err(err)) => last_err = Some(err),
+            Ok((u, Err(err))) => {
+                record_relay_outcome(health, &u, false);
+                last_err = Some(err);
+            }
             Err(_) => {
                 last_err = Some(SubstrateError::TransportUnavailable(
                     "relay query task aborted".into(),
@@ -351,127 +421,16 @@ fn bounded_ws_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_WS_FRAME_BYTES))
 }
 
-fn is_safe_host_port(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && !s
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n' || b == b'@')
-}
-
 async fn connect_ws(
     url: &str,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, SubstrateError> {
     let ws_cfg = bounded_ws_config();
-    if let Some((proxy_host_port, target_host_port)) = resolve_http_connect_proxy(url) {
-        let mut tcp = TcpStream::connect(&proxy_host_port).await.map_err(|e| {
-            SubstrateError::TransportUnavailable(format!("proxy {proxy_host_port}: {e}"))
-        })?;
-        let req = format!(
-            "CONNECT {target_host_port} HTTP/1.1\r\nHost: {target_host_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-        );
-        tcp.write_all(req.as_bytes()).await.map_err(|e| {
-            SubstrateError::TransportUnavailable(format!("proxy CONNECT write: {e}"))
-        })?;
-
-        let mut resp = Vec::with_capacity(256);
-        let mut byte = [0u8; 1];
-        let mut header_complete = false;
-        while resp.len() < 4096 {
-            let n = tcp.read(&mut byte).await.map_err(|e| {
-                SubstrateError::TransportUnavailable(format!("proxy CONNECT read: {e}"))
-            })?;
-            if n == 0 {
-                return Err(SubstrateError::TransportUnavailable(
-                    "proxy closed during CONNECT handshake".into(),
-                ));
-            }
-            resp.push(byte[0]);
-            if resp.ends_with(b"\r\n\r\n") {
-                header_complete = true;
-                break;
-            }
-        }
-        if !header_complete {
-            return Err(SubstrateError::TransportUnavailable(
-                "proxy CONNECT response header exceeded 4096 bytes".into(),
-            ));
-        }
-        let header_str = String::from_utf8_lossy(&resp);
-        let first_line = header_str.lines().next().unwrap_or_default();
-        let mut status_parts = first_line.split_whitespace();
-        let http_ok = status_parts
-            .next()
-            .is_some_and(|v| v.starts_with("HTTP/1."));
-        let code_ok = status_parts.next() == Some("200");
-        if !(http_ok && code_ok) {
-            return Err(SubstrateError::TransportUnavailable(format!(
-                "proxy CONNECT rejected {target_host_port}: {first_line}"
-            )));
-        }
-
-        let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_cfg), None)
-            .await
-            .map_err(|e| SubstrateError::TransportUnavailable(format!("{url} via proxy: {e}")))?;
-        return Ok(ws);
-    }
-
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(ws_cfg), false)
+    let ep = parse_endpoint_url(url, true)?;
+    let tcp = connect_tcp_through_env_proxy(&ep.host, ep.port).await?;
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_cfg), None)
         .await
         .map_err(|e| SubstrateError::TransportUnavailable(format!("{url}: {e}")))?;
     Ok(ws)
-}
-
-fn resolve_http_connect_proxy(url: &str) -> Option<(String, String)> {
-    let (default_port, rest) = if let Some(r) = url.strip_prefix("wss://") {
-        (443u16, r)
-    } else {
-        let r = url.strip_prefix("ws://")?;
-        (80u16, r)
-    };
-
-    let authority = rest.split('/').next()?;
-    if !is_safe_host_port(authority) {
-        return None;
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if let Ok(parsed_port) = p.parse::<u16>() {
-            (h, parsed_port)
-        } else {
-            (authority, default_port)
-        }
-    } else {
-        (authority, default_port)
-    };
-
-    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" {
-        return None;
-    }
-
-    let proxy_raw = std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .or_else(|_| std::env::var("HTTP_PROXY"))
-        .or_else(|_| std::env::var("http_proxy"))
-        .ok()?;
-    let proxy_trimmed = proxy_raw.trim();
-    if proxy_trimmed.is_empty() {
-        return None;
-    }
-    let no_scheme = proxy_trimmed
-        .strip_prefix("http://")
-        .or_else(|| proxy_trimmed.strip_prefix("https://"))
-        .unwrap_or(proxy_trimmed);
-    let authority_part = no_scheme.split('/').next().unwrap_or_default();
-    let proxy_addr = authority_part
-        .rsplit_once('@')
-        .map_or(authority_part, |(_, host_port)| host_port)
-        .to_string();
-    let target_host_port = format!("{host}:{port}");
-    if !is_safe_host_port(&proxy_addr) || !is_safe_host_port(&target_host_port) {
-        return None;
-    }
-
-    Some((proxy_addr, target_host_port))
 }
 
 async fn publish_event_to_relay(

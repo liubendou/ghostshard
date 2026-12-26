@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ghostshard-core",
     "crates/ghostshard-substrates",
+    "crates/ghostshard-courier",
     "crates/ghostshard-cli",
     "crates/ghostshard-viz",
 ]
