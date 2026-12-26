@@ -109,10 +109,20 @@ impl LanGossipAdapter {
     pub fn new(config: LanGossipConfig) -> Result<Self, SubstrateError> {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| SubstrateError::TransportUnavailable(format!("lan socket create: {e}")))?;
-        // Use SO_REUSEADDR (intentionally NOT SO_REUSEPORT on Linux, because SO_REUSEPORT
-        // load-balances multicast to a single socket instead of fanning out to every peer).
+        // Linux fans out multicast with SO_REUSEADDR alone (SO_REUSEPORT load-balances on Linux),
+        // whereas macOS/BSD requires SO_REUSEPORT to allow multiple local multicast peers to bind
+        // the same UDP port and receive every multicast datagram.
         sock.set_reuse_address(true)
             .map_err(|e| SubstrateError::TransportUnavailable(format!("SO_REUSEADDR: {e}")))?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        sock.set_reuse_port(true)
+            .map_err(|e| SubstrateError::TransportUnavailable(format!("SO_REUSEPORT: {e}")))?;
 
         let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.port);
         sock.bind(&bind_addr.into())
