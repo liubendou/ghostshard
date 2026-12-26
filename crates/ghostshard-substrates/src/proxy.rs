@@ -2,12 +2,21 @@ use ghostshard_core::SubstrateError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Parsed network endpoint validated against header-injection and control characters.
+/// Allowed URL schemes when validating untrusted endpoint strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedSchemes {
+    /// Strictly `http://` or `https://` (used by Blind Courier HTTP nodes).
+    HttpOnly,
+    /// Strictly `ws://` or `wss://` (used by NIP-01/78 blind relays).
+    WsOnly,
+}
+
+/// Parsed network endpoint validated against header-injection, SSRF scheme confusion, and control characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedEndpoint {
     /// True for `https://` or `wss://`.
     pub use_tls: bool,
-    /// Validated hostname or IP literal (brackets stripped for IPv6 if needed).
+    /// Validated hostname or bare IP literal (brackets stripped for IPv6).
     pub host: String,
     /// Explicit or scheme-default TCP port.
     pub port: u16,
@@ -15,30 +24,67 @@ pub struct ParsedEndpoint {
     pub path_prefix: String,
 }
 
-/// Validates that a host or host:port string contains no CRLF, whitespace, control bytes, or `@`.
+impl ParsedEndpoint {
+    /// Formats the RFC 9110 `Host` header value, bracketing IPv6 literals and omitting default ports.
+    pub fn http_host_header(&self) -> String {
+        let host_fmt = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default_port = if self.use_tls { 443 } else { 80 };
+        if self.port == default_port {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{}", self.port)
+        }
+    }
+}
+
+/// Validates that a host or host:port string contains no CRLF, whitespace, control bytes, `@`, `?`, or `#`.
 pub fn is_safe_host_port(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 255
-        && !s
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n' || b == b'@')
+        && !s.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || b == b'\r'
+                || b == b'\n'
+                || b == b'@'
+                || b == b'?'
+                || b == b'#'
+        })
 }
 
-/// Parses an HTTP(S) or WS(S) URL cleanly with strict boundary validation.
-pub fn parse_endpoint_url(url: &str, allow_ws: bool) -> Result<ParsedEndpoint, SubstrateError> {
+/// Parses an HTTP(S) or WS(S) URL cleanly with strict scheme, IPv6 bracket, and boundary validation.
+pub fn parse_endpoint_url(
+    url: &str,
+    schemes: AllowedSchemes,
+) -> Result<ParsedEndpoint, SubstrateError> {
     let trimmed = url.trim();
-    let (use_tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, 443u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, 80u16, r)
-    } else if allow_ws && let Some(r) = trimmed.strip_prefix("wss://") {
-        (true, 443u16, r)
-    } else if allow_ws && let Some(r) = trimmed.strip_prefix("ws://") {
-        (false, 80u16, r)
-    } else {
-        return Err(SubstrateError::ProtocolError(format!(
-            "unsupported endpoint scheme: {trimmed}"
-        )));
+    let (use_tls, default_port, rest) = match schemes {
+        AllowedSchemes::HttpOnly => {
+            if let Some(r) = trimmed.strip_prefix("https://") {
+                (true, 443u16, r)
+            } else if let Some(r) = trimmed.strip_prefix("http://") {
+                (false, 80u16, r)
+            } else {
+                return Err(SubstrateError::ProtocolError(format!(
+                    "expected http:// or https:// endpoint: {trimmed}"
+                )));
+            }
+        }
+        AllowedSchemes::WsOnly => {
+            if let Some(r) = trimmed.strip_prefix("wss://") {
+                (true, 443u16, r)
+            } else if let Some(r) = trimmed.strip_prefix("ws://") {
+                (false, 80u16, r)
+            } else {
+                return Err(SubstrateError::ProtocolError(format!(
+                    "expected ws:// or wss:// endpoint: {trimmed}"
+                )));
+            }
+        }
     };
 
     let (authority, raw_path) = match rest.find('/') {
@@ -52,16 +98,26 @@ pub fn parse_endpoint_url(url: &str, allow_ws: bool) -> Result<ParsedEndpoint, S
     }
     if raw_path
         .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n' || b == b'?' || b == b'#')
     {
         return Err(SubstrateError::ProtocolError(
             "invalid characters in endpoint path".into(),
         ));
     }
 
-    let (host, port) = if let Some(bracket_end) = authority.find(']') {
-        let host_part = &authority[..=bracket_end];
-        let tail = &authority[bracket_end + 1..];
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(bracket_end) = after_open.find(']') else {
+            return Err(SubstrateError::ProtocolError(
+                "unclosed ipv6 bracket in authority".into(),
+            ));
+        };
+        let bare_ipv6 = &after_open[..bracket_end];
+        if bare_ipv6.is_empty() || bare_ipv6.contains('[') || bare_ipv6.contains(']') {
+            return Err(SubstrateError::ProtocolError(
+                "malformed ipv6 literal in authority".into(),
+            ));
+        }
+        let tail = &after_open[bracket_end + 1..];
         let port = if let Some(p_str) = tail.strip_prefix(':') {
             p_str
                 .parse::<u16>()
@@ -70,17 +126,29 @@ pub fn parse_endpoint_url(url: &str, allow_ws: bool) -> Result<ParsedEndpoint, S
             default_port
         } else {
             return Err(SubstrateError::ProtocolError(
-                "malformed ipv6 authority".into(),
+                "malformed ipv6 authority suffix".into(),
             ));
         };
-        (host_part.to_string(), port)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let port = p_str
-            .parse::<u16>()
-            .map_err(|_| SubstrateError::ProtocolError("invalid endpoint port".into()))?;
-        (h.to_string(), port)
+        (bare_ipv6.to_string(), port)
     } else {
-        (authority.to_string(), default_port)
+        if authority.contains('[') || authority.contains(']') {
+            return Err(SubstrateError::ProtocolError(
+                "unexpected bracket in endpoint authority".into(),
+            ));
+        }
+        if let Some((h, p_str)) = authority.rsplit_once(':') {
+            if h.is_empty() || h.contains(':') {
+                return Err(SubstrateError::ProtocolError(
+                    "malformed host:port authority (wrap ipv6 in brackets)".into(),
+                ));
+            }
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| SubstrateError::ProtocolError("invalid endpoint port".into()))?;
+            (h.to_string(), port)
+        } else {
+            (authority.to_string(), default_port)
+        }
     };
 
     let path_prefix = raw_path.trim_end_matches('/').to_string();
@@ -100,6 +168,14 @@ pub fn is_loopback_host(host: &str) -> bool {
         || host == "::1"
 }
 
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProxyTarget {
     Socks5(String),
@@ -117,22 +193,37 @@ fn strip_proxy_userinfo_and_scheme(raw: &str) -> Option<String> {
         .rsplit_once('@')
         .map_or(authority, |(_, hp)| hp)
         .to_string();
-    is_safe_host_port(&host_port).then_some(host_port)
+    if !is_safe_host_port(&host_port) || !host_port.contains(':') {
+        return None;
+    }
+    Some(host_port)
 }
 
-fn resolve_env_proxy(target_host: &str) -> Option<ProxyTarget> {
+fn is_socks5_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("socks5://") || lower.starts_with("socks5h://")
+}
+
+fn resolve_env_proxy(target_host: &str) -> Result<Option<ProxyTarget>, SubstrateError> {
     if is_loopback_host(target_host) {
-        return None;
+        return Ok(None);
     }
 
     // 1. Explicit Tor / SOCKS5 override (`GHOSTSHARD_SOCKS5_PROXY=socks5h://127.0.0.1:9050`).
-    if let Ok(socks) = std::env::var("GHOSTSHARD_SOCKS5_PROXY")
-        && let Some(addr) = strip_proxy_userinfo_and_scheme(&socks)
-    {
-        return Some(ProxyTarget::Socks5(addr));
+    //    SECURITY: Fail CLOSED if set but unparseable so users never leak clearnet IP/DNS!
+    if let Ok(socks) = std::env::var("GHOSTSHARD_SOCKS5_PROXY") {
+        let trimmed = socks.trim();
+        if !trimmed.is_empty() {
+            let addr = strip_proxy_userinfo_and_scheme(trimmed).ok_or_else(|| {
+                SubstrateError::ProtocolError(
+                    "GHOSTSHARD_SOCKS5_PROXY is set but invalid (failing closed to prevent IP/DNS leak)".into(),
+                )
+            })?;
+            return Ok(Some(ProxyTarget::Socks5(addr)));
+        }
     }
 
-    // 2. Standard HTTP CONNECT proxy (`HTTPS_PROXY` / `HTTP_PROXY`).
+    // 2. Standard HTTP CONNECT or SOCKS5 proxy (`HTTPS_PROXY` / `HTTP_PROXY`).
     let http_proxy = std::env::var("HTTPS_PROXY")
         .or_else(|_| std::env::var("https_proxy"))
         .or_else(|_| std::env::var("HTTP_PROXY"))
@@ -141,10 +232,10 @@ fn resolve_env_proxy(target_host: &str) -> Option<ProxyTarget> {
     if let Some(raw) = http_proxy
         && let Some(addr) = strip_proxy_userinfo_and_scheme(&raw)
     {
-        if raw.trim().starts_with("socks5") {
-            return Some(ProxyTarget::Socks5(addr));
+        if is_socks5_scheme(&raw) {
+            return Ok(Some(ProxyTarget::Socks5(addr)));
         }
-        return Some(ProxyTarget::HttpConnect(addr));
+        return Ok(Some(ProxyTarget::HttpConnect(addr)));
     }
 
     // 3. Fallback to `ALL_PROXY` when configured for SOCKS5 (`socks5://` / `socks5h://`).
@@ -152,13 +243,13 @@ fn resolve_env_proxy(target_host: &str) -> Option<ProxyTarget> {
         .or_else(|_| std::env::var("all_proxy"))
         .ok();
     if let Some(raw) = all_proxy
-        && raw.trim().starts_with("socks5")
+        && is_socks5_scheme(&raw)
         && let Some(addr) = strip_proxy_userinfo_and_scheme(&raw)
     {
-        return Some(ProxyTarget::Socks5(addr));
+        return Ok(Some(ProxyTarget::Socks5(addr)));
     }
 
-    None
+    Ok(None)
 }
 
 /// Connects a TCP stream to `(host, port)`, transparently tunneling through SOCKS5/Tor
@@ -172,7 +263,7 @@ pub async fn connect_tcp_through_env_proxy(
         return Err(SubstrateError::ProtocolError("unsafe target host".into()));
     }
 
-    match resolve_env_proxy(host) {
+    match resolve_env_proxy(host)? {
         Some(ProxyTarget::Socks5(proxy_addr)) => connect_via_socks5(&proxy_addr, host, port).await,
         Some(ProxyTarget::HttpConnect(proxy_addr)) => {
             connect_via_http_connect(&proxy_addr, host, port).await
@@ -266,7 +357,7 @@ pub async fn connect_via_http_connect(
     target_host: &str,
     target_port: u16,
 ) -> Result<TcpStream, SubstrateError> {
-    let target_host_port = format!("{target_host}:{target_port}");
+    let target_host_port = format_host_port(target_host, target_port);
     if !is_safe_host_port(&target_host_port) {
         return Err(SubstrateError::ProtocolError(
             "unsafe CONNECT target".into(),
@@ -283,6 +374,8 @@ pub async fn connect_via_http_connect(
         .await
         .map_err(|e| SubstrateError::TransportUnavailable(format!("proxy CONNECT write: {e}")))?;
 
+    // Read response header cleanly (still 1 byte at a time after peek? No: HTTP CONNECT has no
+    // response body before TLS ClientHello, so we MUST NOT over-read past `\r\n\r\n`!).
     let mut resp = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     let mut header_complete = false;
@@ -307,15 +400,15 @@ pub async fn connect_via_http_connect(
         ));
     }
     let header_str = String::from_utf8_lossy(&resp);
-    let first_line = header_str.lines().next().unwrap_or_default();
-    let mut status_parts = first_line.split_whitespace();
-    let http_ok = status_parts
-        .next()
-        .is_some_and(|v| v.starts_with("HTTP/1."));
-    let code_ok = status_parts.next() == Some("200");
-    if !(http_ok && code_ok) {
+    let status_line = header_str.lines().next().unwrap_or_default();
+    let status_ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
+    if !status_ok {
         return Err(SubstrateError::TransportUnavailable(format!(
-            "proxy CONNECT rejected {target_host_port}: {first_line}"
+            "proxy CONNECT rejected: {status_line}"
         )));
     }
     Ok(tcp)
@@ -326,52 +419,79 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[test]
+    fn parse_endpoint_url_enforces_schemes_ipv6_brackets_and_blocks_query_or_crlf() {
+        let ep = parse_endpoint_url("https://courier.example.com/sub/", AllowedSchemes::HttpOnly)
+            .unwrap();
+        assert!(ep.use_tls);
+        assert_eq!(ep.host, "courier.example.com");
+        assert_eq!(ep.port, 443);
+        assert_eq!(ep.path_prefix, "/sub");
+        assert_eq!(ep.http_host_header(), "courier.example.com");
+
+        let v6 = parse_endpoint_url("http://[::1]:8799/gs", AllowedSchemes::HttpOnly).unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8799);
+        assert_eq!(v6.http_host_header(), "[::1]:8799");
+        assert!(is_loopback_host(&v6.host));
+
+        // Scheme separation blocks HTTP URLs in WS-only mode and WS URLs in HTTP-only mode.
+        assert!(parse_endpoint_url("https://relay.example.com", AllowedSchemes::WsOnly).is_err());
+        assert!(parse_endpoint_url("wss://relay.example.com", AllowedSchemes::HttpOnly).is_err());
+
+        // Malformed IPv6, query strings, fragments, and CRLF are strictly rejected.
+        assert!(parse_endpoint_url("http://::1:8799", AllowedSchemes::HttpOnly).is_err());
+        assert!(parse_endpoint_url("http://[::1/bad", AllowedSchemes::HttpOnly).is_err());
+        assert!(
+            parse_endpoint_url("http://127.0.0.1:8799/?x=1", AllowedSchemes::HttpOnly).is_err()
+        );
+        assert!(
+            parse_endpoint_url("http://127.0.0.1:8799#frag", AllowedSchemes::HttpOnly).is_err()
+        );
+        assert!(
+            parse_endpoint_url(
+                "https://evil.example\r\nX-Inject: 1",
+                AllowedSchemes::HttpOnly
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
-    async fn socks5_rfc1928_domain_tunnel_handshake_succeeds_against_loopback_proxy() {
+    async fn socks5_client_tunnels_remote_domain_cleanly_over_rfc1928() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = listener.local_addr().unwrap().to_string();
+        let addr = listener.local_addr().unwrap();
 
         let srv = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut g = [0u8; 3];
-            sock.read_exact(&mut g).await.unwrap();
-            assert_eq!(g, [0x05, 0x01, 0x00]);
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x00]);
             sock.write_all(&[0x05, 0x00]).await.unwrap();
 
-            let mut hdr = [0u8; 5];
-            sock.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(&hdr[..4], &[0x05, 0x01, 0x00, 0x03]);
-            let dlen = usize::from(hdr[4]);
-            let mut domain_port = vec![0u8; dlen + 2];
-            sock.read_exact(&mut domain_port).await.unwrap();
-            assert_eq!(&domain_port[..dlen], b"relay.example.onion");
-            assert_eq!(
-                u16::from_be_bytes([domain_port[dlen], domain_port[dlen + 1]]),
-                443
-            );
+            let mut head = [0u8; 5];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let dlen = usize::from(head[4]);
+            let mut domain = vec![0u8; dlen];
+            sock.read_exact(&mut domain).await.unwrap();
+            assert_eq!(domain, b"nos.lol");
+            let mut port_bytes = [0u8; 2];
+            sock.read_exact(&mut port_bytes).await.unwrap();
+            assert_eq!(u16::from_be_bytes(port_bytes), 443);
 
-            // Success reply with IPv4 0.0.0.0:0
-            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90])
                 .await
                 .unwrap();
-            sock.write_all(b"TUNNEL_OK").await.unwrap();
+            sock.write_all(b"OK_TUNNEL").await.unwrap();
         });
 
-        let mut stream = connect_via_socks5(&proxy_addr, "relay.example.onion", 443)
+        let mut stream = connect_via_socks5(&addr.to_string(), "nos.lol", 443)
             .await
             .unwrap();
         let mut buf = [0u8; 9];
         stream.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"TUNNEL_OK");
+        assert_eq!(&buf, b"OK_TUNNEL");
         srv.await.unwrap();
-    }
-
-    #[test]
-    fn url_parser_rejects_crlf_and_strips_userinfo() {
-        assert!(parse_endpoint_url("https://evil.com\r\nX-Inject: 1/path", false).is_err());
-        assert_eq!(
-            strip_proxy_userinfo_and_scheme("http://user:secretpass@127.0.0.1:20171/"),
-            Some("127.0.0.1:20171".to_string())
-        );
     }
 }

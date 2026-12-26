@@ -13,9 +13,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 
-use crate::proxy::{ParsedEndpoint, connect_tcp_through_env_proxy, parse_endpoint_url};
+use crate::proxy::{
+    AllowedSchemes, ParsedEndpoint, connect_tcp_through_env_proxy, parse_endpoint_url,
+};
 
 const COURIER_SIGN_PREFIX: &[u8] = b"ghostshard.v1.courier.put";
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Builds the canonical 89-byte signable buffer authenticated by `EphemeralWriteAuth` on courier PUTs.
@@ -49,8 +52,9 @@ impl Default for BlindCourierConfig {
 
 /// TCP/HTTP(S) zero-knowledge Blind Courier substrate adapter (3rd heterogeneous carrier).
 ///
-/// Works seamlessly across UDP-firewalled networks (port 443 TCP), Tor/SOCKS5 proxies, and
-/// self-hosted friend nodes without ever revealing user identity or plaintext.
+/// Works seamlessly across UDP-firewalled networks (port 443 TCP), TLS reverse proxies
+/// (Caddy/Nginx with `Content-Length` or `Transfer-Encoding: chunked`), Tor/SOCKS5 proxies,
+/// and self-hosted friend nodes without ever revealing user identity or plaintext.
 pub struct BlindCourierAdapter {
     endpoints: Vec<(String, ParsedEndpoint)>,
     io_timeout: Duration,
@@ -70,7 +74,7 @@ impl BlindCourierAdapter {
 
         let mut parsed = Vec::with_capacity(config.endpoints.len());
         for url in config.endpoints {
-            let ep = parse_endpoint_url(&url, false)?;
+            let ep = parse_endpoint_url(&url, AllowedSchemes::HttpOnly)?;
             parsed.push((url, ep));
         }
 
@@ -128,10 +132,9 @@ impl SubstrateAdapter for BlindCourierAdapter {
             let timeout = self.io_timeout;
             join_set.spawn(async move {
                 let path = format!("{}/v1/shards/{coord_c}", ep_c.path_prefix);
+                let host_hdr = ep_c.http_host_header();
                 let req_head = format!(
-                    "PUT {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-GS-VK: {vk_c}\r\nX-GS-Sig: {sig_c}\r\n\r\n",
-                    ep_c.host,
-                    ep_c.port,
+                    "PUT {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-GS-VK: {vk_c}\r\nX-GS-Sig: {sig_c}\r\n\r\n",
                     body_c.len()
                 );
                 let (status, _) =
@@ -190,10 +193,9 @@ impl SubstrateAdapter for BlindCourierAdapter {
             let timeout = self.io_timeout;
             join_set.spawn(async move {
                 let path = format!("{}/v1/shards/{coord_c}?vk={vk_c}", ep_c.path_prefix);
-                let req_head = format!(
-                    "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-                    ep_c.host, ep_c.port
-                );
+                let host_hdr = ep_c.http_host_header();
+                let req_head =
+                    format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
                 let res = match tokio::time::timeout(
                     timeout,
                     execute_http(&ep_c, &tls, req_head.as_bytes(), &[]),
@@ -276,6 +278,12 @@ async fn execute_http(
     }
 }
 
+enum BodyFraming {
+    Chunked,
+    ContentLength(usize),
+    UntilEof,
+}
+
 async fn roundtrip_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head: &[u8],
@@ -297,31 +305,252 @@ async fn roundtrip_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    while raw.len() < MAX_HTTP_RESPONSE_BYTES {
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(SubstrateError::ProtocolError(
+                "HTTP response headers exceeded 16 KiB".into(),
+            ));
+        }
         let n = stream
             .read(&mut chunk)
             .await
             .map_err(|e| SubstrateError::TransportUnavailable(format!("courier read: {e}")))?;
         if n == 0 {
-            break;
+            return Err(SubstrateError::ProtocolError(
+                "malformed HTTP response from courier (EOF before headers)".into(),
+            ));
         }
-        let take = n.min(MAX_HTTP_RESPONSE_BYTES - raw.len());
+        let take = n.min(MAX_HTTP_RESPONSE_BYTES.saturating_sub(raw.len()));
         raw.extend_from_slice(&chunk[..take]);
-    }
-
-    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(SubstrateError::ProtocolError(
-            "malformed HTTP response from courier".into(),
-        ));
     };
+
     let header_str = String::from_utf8_lossy(&raw[..header_end]);
-    let status_line = header_str.lines().next().unwrap_or_default();
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or_default();
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| SubstrateError::ProtocolError("invalid HTTP status line".into()))?;
 
-    let body_bytes = raw[header_end + 4..].to_vec();
-    Ok((status, body_bytes))
+    let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let lname = name.trim().to_ascii_lowercase();
+            let lval = val.trim().to_ascii_lowercase();
+            if lname == "transfer-encoding" && lval.contains("chunked") {
+                is_chunked = true;
+            } else if lname == "content-length"
+                && let Ok(n) = lval.parse::<usize>()
+            {
+                content_len = Some(n);
+            }
+        }
+    }
+
+    let framing = if status == 204 || status == 304 {
+        BodyFraming::ContentLength(0)
+    } else if is_chunked {
+        BodyFraming::Chunked
+    } else if let Some(n) = content_len {
+        if n > MAX_HTTP_RESPONSE_BYTES {
+            return Err(SubstrateError::ProtocolError(
+                "courier Content-Length exceeded maximum".into(),
+            ));
+        }
+        BodyFraming::ContentLength(n)
+    } else {
+        BodyFraming::UntilEof
+    };
+
+    let mut body_buf = raw[header_end + 4..].to_vec();
+    match framing {
+        BodyFraming::ContentLength(expected) => {
+            while body_buf.len() < expected {
+                let need = expected - body_buf.len();
+                let to_read = need.min(chunk.len());
+                let n = stream.read(&mut chunk[..to_read]).await.map_err(|e| {
+                    SubstrateError::TransportUnavailable(format!("courier body read: {e}"))
+                })?;
+                if n == 0 {
+                    return Err(SubstrateError::ProtocolError(
+                        "courier closed before Content-Length completed".into(),
+                    ));
+                }
+                body_buf.extend_from_slice(&chunk[..n]);
+            }
+            body_buf.truncate(expected);
+            Ok((status, body_buf))
+        }
+        BodyFraming::Chunked => loop {
+            match try_decode_chunked(&body_buf)? {
+                Some(decoded) => return Ok((status, decoded)),
+                None => {
+                    if body_buf.len() >= MAX_HTTP_RESPONSE_BYTES {
+                        return Err(SubstrateError::ProtocolError(
+                            "chunked HTTP response exceeded maximum".into(),
+                        ));
+                    }
+                    let n = stream.read(&mut chunk).await.map_err(|e| {
+                        SubstrateError::TransportUnavailable(format!("courier chunked read: {e}"))
+                    })?;
+                    if n == 0 {
+                        return Err(SubstrateError::ProtocolError(
+                            "truncated chunked HTTP response".into(),
+                        ));
+                    }
+                    let take = n.min(MAX_HTTP_RESPONSE_BYTES - body_buf.len());
+                    body_buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        },
+        BodyFraming::UntilEof => {
+            while body_buf.len() < MAX_HTTP_RESPONSE_BYTES {
+                let n = stream.read(&mut chunk).await.map_err(|e| {
+                    SubstrateError::TransportUnavailable(format!("courier eof read: {e}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                let take = n.min(MAX_HTTP_RESPONSE_BYTES - body_buf.len());
+                body_buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok((status, body_buf))
+        }
+    }
+}
+
+/// Attempts to decode an HTTP/1.1 `Transfer-Encoding: chunked` body.
+/// Returns `Ok(None)` when more bytes are still needed from the wire.
+fn try_decode_chunked(buf: &[u8]) -> Result<Option<Vec<u8>>, SubstrateError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&buf[pos..pos + rel_crlf])
+            .map_err(|_| SubstrateError::ProtocolError("invalid chunk size UTF-8".into()))?;
+        let hex_part = size_line.split(';').next().unwrap_or_default().trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| SubstrateError::ProtocolError("invalid chunk size hex".into()))?;
+        pos += rel_crlf + 2;
+
+        if chunk_len == 0 {
+            // Wait until terminating empty trailer line (`\r\n` or `...\r\n\r\n`).
+            if buf[pos..].starts_with(b"\r\n") || buf[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(SubstrateError::ProtocolError(
+                "decoded chunked body exceeded maximum".into(),
+            ));
+        }
+        if buf.len() < pos + chunk_len + 2 {
+            return Ok(None);
+        }
+        out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err(SubstrateError::ProtocolError(
+                "missing CRLF after chunk data".into(),
+            ));
+        }
+        pos += chunk_len + 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn courier_http_client_handles_chunked_encoding_and_keepalive_content_length() {
+        // 1. Mock reverse proxy returning Transfer-Encoding: chunked WITHOUT closing socket!
+        let listener_chunked = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_chunked = listener_chunked.local_addr().unwrap();
+        let payload = vec![0x5Au8; SHARD_WIRE_BYTES];
+        let payload_c = payload.clone();
+
+        let srv_chunked = tokio::spawn(async move {
+            let (mut sock, _) = listener_chunked.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let part1 = &payload_c[..400];
+            let part2 = &payload_c[400..];
+            let mut resp = Vec::new();
+            resp.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            resp.extend_from_slice(format!("{:x}\r\n", part1.len()).as_bytes());
+            resp.extend_from_slice(part1);
+            resp.extend_from_slice(b"\r\n");
+            resp.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
+            resp.extend_from_slice(part2);
+            resp.extend_from_slice(b"\r\n0\r\n\r\n");
+            sock.write_all(&resp).await.unwrap();
+            // Intentionally keep socket open to prove client stops immediately after 0\r\n\r\n!
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let ep = parse_endpoint_url(&format!("http://{addr_chunked}"), AllowedSchemes::HttpOnly)
+            .unwrap();
+        let mut tcp = TcpStream::connect((ep.host.as_str(), ep.port))
+            .await
+            .unwrap();
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(2),
+            roundtrip_http_stream(
+                &mut tcp,
+                b"GET /test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                &[],
+            ),
+        )
+        .await
+        .expect("chunked proxy must not wait for EOF")
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, payload);
+        srv_chunked.abort();
+
+        // 2. Mock proxy returning Content-Length: 846 while keeping socket open!
+        let listener_cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cl = listener_cl.local_addr().unwrap();
+        let payload_cl = vec![0xA5u8; SHARD_WIRE_BYTES];
+        let payload_cl2 = payload_cl.clone();
+
+        let srv_cl = tokio::spawn(async move {
+            let (mut sock, _) = listener_cl.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                payload_cl2.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&payload_cl2).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let mut tcp2 = TcpStream::connect(addr_cl).await.unwrap();
+        let (status2, body2) = tokio::time::timeout(
+            Duration::from_secs(2),
+            roundtrip_http_stream(
+                &mut tcp2,
+                b"GET /test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                &[],
+            ),
+        )
+        .await
+        .expect("Content-Length proxy must not wait for EOF")
+        .unwrap();
+        assert_eq!(status2, 200);
+        assert_eq!(body2, payload_cl);
+        srv_cl.abort();
+    }
 }

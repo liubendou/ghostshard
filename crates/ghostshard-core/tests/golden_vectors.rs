@@ -555,11 +555,22 @@ fn verify_cross_language_golden_test_vectors() {
         v.gsf1_chunking.payload_blake3_hex
     );
 
-    // 7. Verify Blind Courier 89-byte Ed25519 write signature
+    // 7. Verify Blind Courier 89-byte Ed25519 write signature (re-deriving signable from blob 0!)
     let coord0 = ShardCoordinate::from_bytes(from_hex_32(&v.blind_courier_put.coordinate_hex));
     assert_eq!(coord0, targets0[0].coordinate);
-    let signable = from_hex(&v.blind_courier_put.signable_89b_hex);
-    assert_eq!(signable.len(), 89);
+    let blob0_raw = from_hex(&v.shard_unseal_and_reconstruct.sealed_shards[0].wire_846b_hex);
+    let blob0_hash = kdf::hash32(&blob0_raw);
+    assert_eq!(to_hex(&blob0_hash), v.blind_courier_put.blob_blake3_hex);
+    let mut recomputed_signable = [0u8; 89];
+    recomputed_signable[0..25].copy_from_slice(b"ghostshard.v1.courier.put");
+    recomputed_signable[25..57].copy_from_slice(coord0.as_bytes());
+    recomputed_signable[57..89].copy_from_slice(&blob0_hash);
+    assert_eq!(
+        to_hex(&recomputed_signable),
+        v.blind_courier_put.signable_89b_hex
+    );
     let sig = from_hex_64(&v.blind_courier_put.ed25519_sig_hex);
-    targets0[0].verify_payload(&signable, &sig).unwrap();
+    targets0[0]
+        .verify_payload(&recomputed_signable, &sig)
+        .unwrap();
 }

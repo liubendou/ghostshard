@@ -30,7 +30,8 @@ pub mod types;
 
 pub use chunking::{
     AssembledPayload, CHUNK_FRAME_MAGIC, ChunkReassembler, ContentKind, DEFAULT_CHUNK_DATA_BYTES,
-    MAX_TRANSFER_BYTES, ReassemblyOutcome, split_payload_into_envelopes,
+    MAX_TRANSFER_BYTES, PendingTransferSnapshot, ReassemblyOutcome, sanitize_filename,
+    split_payload_into_envelopes,
 };
 pub use error::{CoreError, SubstrateError};
 pub use hopping::{CoordinateRxTracker, CoordinateTxChain, DEFAULT_LOOKAHEAD_WINDOW, ShardTarget};

@@ -33,9 +33,11 @@ struct Args {
 async fn main() -> ExitCode {
     let args = Args::parse();
     let addr = SocketAddr::new(args.bind, args.port);
+    let max_shards = args.max_shards.max(100);
+    let ttl_hours = args.ttl_hours.clamp(1, 720);
     let store = CourierStore::new(CourierServerConfig {
-        max_shards: args.max_shards.max(100),
-        ttl: Duration::from_secs(args.ttl_hours.clamp(1, 720) * 3600),
+        max_shards,
+        ttl: Duration::from_secs(ttl_hours * 3600),
     });
 
     let app = build_courier_router(store);
@@ -48,8 +50,7 @@ async fn main() -> ExitCode {
     };
 
     println!(
-        "GhostShard Zero-Knowledge Blind Courier listening on http://{addr} (max_shards={}, ttl={}h)",
-        args.max_shards, args.ttl_hours
+        "GhostShard Zero-Knowledge Blind Courier listening on http://{addr} (max_shards={max_shards}, ttl={ttl_hours}h)"
     );
     if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(async {

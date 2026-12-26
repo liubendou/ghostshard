@@ -190,6 +190,9 @@ pub(crate) struct HybridRatchetSnapshot {
     #[zeroize(skip)]
     #[serde(default)]
     expected_initiator_ek0_commitment: Option<([u8; 32], [u8; 32])>,
+    #[zeroize(skip)]
+    #[serde(default)]
+    stale_ek_strikes: u8,
 }
 
 struct PeerReceiverKey {
@@ -339,6 +342,9 @@ pub struct HybridRatchet {
     /// Present only on a `CompactPairingInvite` (`gs2:`) Responder until Initiator's first
     /// `FLAG_ADVERTISE_EK` (`ek_id = 0`) is cryptographically verified against `(x25519_pk, ek_hash)`.
     expected_initiator_ek0_commitment: Option<([u8; 32], [u8; 32])>,
+    /// Counts consecutive non-KEM messages received at the current RX epoch so a dropped initial
+    /// or rotated `FLAG_ADVERTISE_EK` self-heals automatically without deadlocking at Epoch 0.
+    stale_ek_strikes: u8,
 }
 
 impl HybridRatchet {
@@ -439,6 +445,7 @@ impl HybridRatchet {
             need_advertise_ek,
             last_sent_was_kem: false,
             expected_initiator_ek0_commitment,
+            stale_ek_strikes: 0,
         }
     }
 
@@ -510,6 +517,7 @@ impl HybridRatchet {
             && (!can_kem || self.last_sent_was_kem)
         {
             self.need_advertise_ek = false;
+            self.stale_ek_strikes = 0;
             self.last_sent_was_kem = false;
             (
                 FLAG_ADVERTISE_EK,
@@ -800,13 +808,9 @@ impl HybridRatchet {
             }
         }
 
-        // If peer is still sending on an older epoch than our active RX epoch, re-advertise our EK.
-        if sender_epoch < self.rx_active.epoch {
-            self.need_advertise_ek = true;
-        }
-
-        // 2b. Commit prepared RX extension.
+        // 2b. Commit prepared RX extension and self-heal dropped EK advertisements (including gs2 Epoch 0!).
         let mut advance_rx_coord_mix = None;
+        let mut rx_advanced_now = false;
         match prepared_ext {
             PreparedExtension::None => {}
             PreparedExtension::AdvanceRx {
@@ -818,10 +822,26 @@ impl HybridRatchet {
                 let old_slot = std::mem::replace(&mut self.my_receiver, new_receiver_slot);
                 self.prev_receiver = Some(old_slot);
                 self.need_advertise_ek = true;
+                self.stale_ek_strikes = 0;
+                rx_advanced_now = true;
             }
             PreparedExtension::UpdatePeerEk(peer_key) => {
                 self.peer_receiver = Some(peer_key);
                 self.expected_initiator_ek0_commitment = None;
+            }
+        }
+
+        if !rx_advanced_now {
+            if sender_epoch < self.rx_active.epoch {
+                self.need_advertise_ek = true;
+                self.stale_ek_strikes = 0;
+            } else {
+                // Peer sent without advancing our RX epoch (e.g., our initial gs2 or rotated EK was dropped).
+                self.stale_ek_strikes = self.stale_ek_strikes.saturating_add(1);
+                if self.stale_ek_strikes >= 2 {
+                    self.need_advertise_ek = true;
+                    self.stale_ek_strikes = 0;
+                }
             }
         }
 
@@ -916,6 +936,7 @@ impl HybridRatchet {
             need_advertise_ek: self.need_advertise_ek,
             last_sent_was_kem: self.last_sent_was_kem,
             expected_initiator_ek0_commitment: self.expected_initiator_ek0_commitment,
+            stale_ek_strikes: self.stale_ek_strikes,
         }
     }
 
@@ -988,6 +1009,7 @@ impl HybridRatchet {
             need_advertise_ek: snap.need_advertise_ek,
             last_sent_was_kem: snap.last_sent_was_kem,
             expected_initiator_ek0_commitment: snap.expected_initiator_ek0_commitment,
+            stale_ek_strikes: snap.stale_ek_strikes,
         })
     }
 }

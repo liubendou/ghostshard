@@ -4,4 +4,4 @@ docs/
 test-vectors/
 *.log
 *.enc
-*.lock
+.*.lock

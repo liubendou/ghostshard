@@ -306,6 +306,56 @@ fn compact_gs2_pairing_verifies_ek_commitment_and_advances_pq_epochs_both_ways()
 }
 
 #[test]
+fn gs2_dropped_first_initiator_advertise_ek_still_recovers_pq_ratchet() {
+    let cfg = ThresholdConfig::default();
+    let (mut alice, full_invite) = Session::new_initiator(cfg).unwrap();
+    let compact = full_invite.to_compact().unwrap();
+    let mut bob = Session::from_compact_invite(&compact, cfg).unwrap();
+
+    // 1. Alice sends her very first message carrying FLAG_ADVERTISE_EK(ek_id=0),
+    //    AND IT IS COMPLETELY DROPPED IN TRANSIT!
+    let _dropped_alice_first = alice.seal_message(b"alice-first-ek0-dropped", 900).unwrap();
+
+    // 2. Bob (still at Epoch 0 without Alice's EK0) sends 2 messages to Alice.
+    for i in 0..2u64 {
+        let out_b = bob
+            .seal_message(format!("bob-epoch0-{i}").as_bytes(), 901 + i)
+            .unwrap();
+        let rec = deliver_subset(&mut alice, &out_b, &[0, 4, 8])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.plaintext, format!("bob-epoch0-{i}").as_bytes());
+    }
+
+    // 3. Alice's stale_ek_strikes reached 2 -> Alice re-advertises EK0 automatically!
+    //    Continue a few alternating turns and confirm BOTH peers advance to PQ Epoch >= 1!
+    for round in 0..4u64 {
+        let out_a = alice
+            .seal_message(format!("alice-heal-{round}").as_bytes(), 910 + round)
+            .unwrap();
+        let rec_a = deliver_subset(&mut bob, &out_a, &[1, 5, 7])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_a.plaintext, format!("alice-heal-{round}").as_bytes());
+
+        let out_b = bob
+            .seal_message(format!("bob-heal-{round}").as_bytes(), 920 + round)
+            .unwrap();
+        let rec_b = deliver_subset(&mut alice, &out_b, &[2, 6, 8])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_b.plaintext, format!("bob-heal-{round}").as_bytes());
+    }
+
+    assert!(
+        alice.tx_epoch() >= 1 && bob.tx_epoch() >= 1,
+        "dropped initial gs2 EK0 must self-heal and advance PQ epochs in both directions (alice={}, bob={})",
+        alice.tx_epoch(),
+        bob.tx_epoch()
+    );
+}
+
+#[test]
 fn chunked_long_text_and_binary_transfer_over_constant_846_byte_shards() {
     use ghostshard_core::{
         ChunkReassembler, ContentKind, ReassemblyOutcome, split_payload_into_envelopes,

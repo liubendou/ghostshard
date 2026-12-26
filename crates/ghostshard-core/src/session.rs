@@ -5,7 +5,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::erasure::{self, ShardSealContext, VerifiedShard};
 use crate::error::CoreError;
@@ -15,16 +15,18 @@ use crate::hopping::{
 };
 use crate::pairing::{CompactPairingInvite, PairingInvite};
 use crate::ratchet::{HybridRatchet, HybridRatchetSnapshot};
-use crate::substrate::{GetShardRequest, PutShardRequest};
+use crate::substrate::{EphemeralWriteAuth, GetShardRequest, PutShardRequest};
 use crate::types::{
-    PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, SecretBytes32, ShardRejectReason,
-    ThresholdConfig,
+    PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, SecretBytes32, ShardCoordinate,
+    ShardRejectReason, ThresholdConfig,
 };
 
 const MAX_PARTIAL_BUFFERS: usize = 48;
 const MAX_BUFFERED_EVENTS: usize = 1024;
 const STATE_MAGIC: &[u8; 8] = b"GSSTATE2";
 const STATE_FORMAT_VERSION: u8 = 2;
+const STATE_RAWKEY_MAGIC: &[u8; 8] = b"GSRAWK01";
+const OUTBOX_SEAL_MAGIC: &[u8; 8] = b"GSOUTBX1";
 /// OWASP 2025 minimum memory-hard Argon2id parameters: 19 MiB RAM, 2 iterations, 1 lane.
 const STATE_ARGON2_M_KIB: u32 = 19 * 1024;
 const STATE_ARGON2_T_COST: u32 = 2;
@@ -87,6 +89,109 @@ pub struct OutboundMessage {
     pub carried_pq_ratchet: bool,
     /// All `n` sealed shards ready to fan out across heterogeneous public substrates.
     pub shards: Vec<OutboundShard>,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct OutboxShardSnapshot {
+    #[zeroize(skip)]
+    shard_index: u8,
+    #[zeroize(skip)]
+    coordinate: [u8; 32],
+    #[zeroize(skip)]
+    ratchet_epoch: u32,
+    #[zeroize(skip)]
+    msg_seq: u64,
+    #[zeroize(skip)]
+    substrate_route_seed: [u8; 32],
+    blob: Vec<u8>,
+    ed25519_seed: [u8; 32],
+    bip340_seed: [u8; 32],
+    #[zeroize(skip)]
+    bip340_xonly: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct OutboxMessageSnapshot {
+    #[zeroize(skip)]
+    epoch: u32,
+    #[zeroize(skip)]
+    seq: u64,
+    #[zeroize(skip)]
+    carried_pq_ratchet: bool,
+    shards: Vec<OutboxShardSnapshot>,
+}
+
+impl OutboundMessage {
+    /// Encrypts this already-sealed [`OutboundMessage`] under a 256-bit vault key so offline
+    /// outbox retries can re-dispatch the exact same shards idempotently without ever rolling
+    /// back [`Session`] or re-sealing `(epoch, seq)` with a conflicting `envelope_digest`.
+    pub fn seal_for_outbox(&self, key: &SecretBytes32) -> Result<Vec<u8>, CoreError> {
+        let snap = OutboxMessageSnapshot {
+            epoch: self.epoch,
+            seq: self.seq,
+            carried_pq_ratchet: self.carried_pq_ratchet,
+            shards: self
+                .shards
+                .iter()
+                .map(|s| {
+                    let (ed25519_seed, bip340_seed, bip340_xonly) =
+                        s.put_request.write_auth.export_seeds();
+                    OutboxShardSnapshot {
+                        shard_index: s.shard_index,
+                        coordinate: *s.put_request.coordinate.as_bytes(),
+                        ratchet_epoch: s.put_request.ratchet_epoch,
+                        msg_seq: s.put_request.msg_seq,
+                        substrate_route_seed: s.put_request.substrate_route_seed,
+                        blob: s.put_request.blob.as_bytes().to_vec(),
+                        ed25519_seed,
+                        bip340_seed,
+                        bip340_xonly,
+                    }
+                })
+                .collect(),
+        };
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&snap)
+                .map_err(|_| CoreError::CryptoFailure("outbox snapshot serialization failed"))?,
+        );
+        seal_with_raw_key(OUTBOX_SEAL_MAGIC, key, &plaintext)
+    }
+
+    /// Authenticates and restores a previously sealed [`OutboundMessage`] for idempotent retry.
+    pub fn open_from_outbox(sealed: &[u8], key: &SecretBytes32) -> Result<Self, CoreError> {
+        let plaintext = open_with_raw_key(OUTBOX_SEAL_MAGIC, key, sealed)?;
+        let snap: OutboxMessageSnapshot =
+            serde_json::from_slice(&plaintext).map_err(|_| CoreError::AuthenticationFailed)?;
+        drop(plaintext);
+
+        let mut shards = Vec::with_capacity(snap.shards.len());
+        for s in &snap.shards {
+            let blob = RawShardBlob::new(s.blob.clone())?;
+            let write_auth = EphemeralWriteAuth::from_seeds(
+                SecretBytes32::from_bytes(s.ed25519_seed),
+                SecretBytes32::from_bytes(s.bip340_seed),
+                s.bip340_xonly,
+            );
+            shards.push(OutboundShard {
+                shard_index: s.shard_index,
+                put_request: PutShardRequest {
+                    coordinate: ShardCoordinate::from_bytes(s.coordinate),
+                    ratchet_epoch: s.ratchet_epoch,
+                    msg_seq: s.msg_seq,
+                    shard_index: s.shard_index,
+                    substrate_route_seed: s.substrate_route_seed,
+                    blob,
+                    write_auth,
+                },
+            });
+        }
+        Ok(Self {
+            epoch: snap.epoch,
+            seq: snap.seq,
+            carried_pq_ratchet: snap.carried_pq_ratchet,
+            shards,
+        })
+    }
 }
 
 /// One pending receive slot and its uncollected `GetShardRequest` probes.
@@ -621,6 +726,49 @@ impl Session {
         })
     }
 
+    /// Exports the full session state encrypted directly with a high-entropy 256-bit key
+    /// (`XChaCha20-Poly1305` with fresh 24B CSPRNG nonce, skipping inner Argon2id).
+    ///
+    /// Intended for multi-contact encrypted vaults whose outer container already performs
+    /// memory-hard Argon2id key derivation once on unlock.
+    pub fn export_sealed_state_with_key(&self, key: &SecretBytes32) -> Result<Vec<u8>, CoreError> {
+        let snapshot = SessionSnapshot {
+            config: self.config,
+            ratchet: self.ratchet.export_snapshot(),
+            tx_coords: self.tx_coords.export_snapshot(),
+            rx_coords: self.rx_coords.export_snapshot(),
+            safety_fingerprint: self.safety_fingerprint.clone(),
+        };
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&snapshot)
+                .map_err(|_| CoreError::CryptoFailure("session snapshot serialization failed"))?,
+        );
+        seal_with_raw_key(STATE_RAWKEY_MAGIC, key, &plaintext)
+    }
+
+    /// Authenticates and restores a [`Session`] sealed with [`Self::export_sealed_state_with_key`].
+    pub fn import_sealed_state_with_key(
+        sealed: &[u8],
+        key: &SecretBytes32,
+    ) -> Result<Self, CoreError> {
+        let plaintext = open_with_raw_key(STATE_RAWKEY_MAGIC, key, sealed)?;
+        let snapshot: SessionSnapshot =
+            serde_json::from_slice(&plaintext).map_err(|_| CoreError::AuthenticationFailed)?;
+        drop(plaintext);
+        let ratchet = HybridRatchet::from_snapshot(&snapshot.ratchet, snapshot.config)?;
+        let tx_coords = CoordinateTxChain::from_snapshot(snapshot.tx_coords, snapshot.config);
+        let rx_coords = CoordinateRxTracker::from_snapshot(snapshot.rx_coords, snapshot.config);
+        Ok(Self {
+            config: snapshot.config,
+            ratchet,
+            tx_coords,
+            rx_coords,
+            safety_fingerprint: snapshot.safety_fingerprint,
+            partial_buffers: BTreeMap::new(),
+            events: VecDeque::new(),
+        })
+    }
+
     fn push_event(&mut self, event: ProtocolEvent) {
         if self.events.len() >= MAX_BUFFERED_EVENTS {
             let _ = self.events.pop_front();
@@ -639,6 +787,60 @@ impl fmt::Debug for Session {
             .field("partial_slots", &self.partial_buffers.len())
             .finish()
     }
+}
+
+fn seal_with_raw_key(
+    magic: &[u8; 8],
+    key: &SecretBytes32,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let mut nonce_bytes = [0u8; 24];
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|_| CoreError::CryptoFailure("os csprng unavailable for raw-key nonce"))?;
+    let mut header = [0u8; 32];
+    header[0..8].copy_from_slice(magic);
+    header[8..32].copy_from_slice(&nonce_bytes);
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+    let ciphertext = cipher
+        .encrypt(
+            &XNonce::from(nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
+        .map_err(|_| CoreError::CryptoFailure("raw-key aead encryption failed"))?;
+    let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn open_with_raw_key(
+    magic: &[u8; 8],
+    key: &SecretBytes32,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if sealed.len() <= 32 + 16 {
+        return Err(CoreError::AuthenticationFailed);
+    }
+    let (header, ciphertext) = sealed.split_at(32);
+    if &header[0..8] != magic {
+        return Err(CoreError::AuthenticationFailed);
+    }
+    let mut nonce_bytes = [0u8; 24];
+    nonce_bytes.copy_from_slice(&header[8..32]);
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+    let plain = cipher
+        .decrypt(
+            &XNonce::from(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .map_err(|_| CoreError::AuthenticationFailed)?;
+    Ok(Zeroizing::new(plain))
 }
 
 fn derive_state_key_argon2id(

@@ -6,6 +6,7 @@
 //! preventing third-party overwrite poisoning while revealing zero user identity or plaintext.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ impl Default for CourierServerConfig {
 }
 
 struct StoredEntry {
+    generation: u64,
     verifying_key: [u8; 32],
     blob: Vec<u8>,
     expires_at: Instant,
@@ -47,44 +49,65 @@ struct StoredEntry {
 
 struct StoreInner {
     entries: HashMap<[u8; 32], StoredEntry>,
-    order: VecDeque<[u8; 32]>,
-    puts_accepted: u64,
-    puts_rejected: u64,
-    gets_hit: u64,
+    /// Generation-tagged FIFO queue eliminating stale duplicate eviction and TTL head-of-line blocking.
+    order: VecDeque<(u64, [u8; 32])>,
+    next_generation: u64,
 }
 
 /// Thread-safe bounded in-memory dead-drop store for `ghostshard-courier`.
 #[derive(Clone)]
 pub struct CourierStore {
     inner: Arc<RwLock<StoreInner>>,
+    puts_accepted: Arc<AtomicU64>,
+    puts_rejected: Arc<AtomicU64>,
+    gets_hit: Arc<AtomicU64>,
     config: CourierServerConfig,
 }
 
 impl CourierStore {
-    /// Creates a new bounded zero-knowledge courier store.
-    pub fn new(config: CourierServerConfig) -> Self {
+    /// Creates a new bounded zero-knowledge courier store (clamping `max_shards >= 1`).
+    pub fn new(mut config: CourierServerConfig) -> Self {
+        config.max_shards = config.max_shards.max(1);
         Self {
             inner: Arc::new(RwLock::new(StoreInner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
-                puts_accepted: 0,
-                puts_rejected: 0,
-                gets_hit: 0,
+                next_generation: 1,
             })),
+            puts_accepted: Arc::new(AtomicU64::new(0)),
+            puts_rejected: Arc::new(AtomicU64::new(0)),
+            gets_hit: Arc::new(AtomicU64::new(0)),
             config,
         }
     }
 
     fn evict_expired(inner: &mut StoreInner, now: Instant) {
-        while let Some(&front) = inner.order.front() {
-            let expired = inner
+        while let Some(&(gen_id, key)) = inner.order.front() {
+            match inner.entries.get(&key) {
+                None => {
+                    let _ = inner.order.pop_front();
+                }
+                Some(entry) if entry.generation != gen_id => {
+                    // Superseded queue entry from an earlier same-key refresh; drop cleanly.
+                    let _ = inner.order.pop_front();
+                }
+                Some(entry) if entry.expires_at <= now => {
+                    let _ = inner.order.pop_front();
+                    inner.entries.remove(&key);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn evict_oldest_live(inner: &mut StoreInner) {
+        while let Some((gen_id, key)) = inner.order.pop_front() {
+            let matches = inner
                 .entries
-                .get(&front)
-                .is_none_or(|entry| entry.expires_at <= now);
-            if expired {
-                let _ = inner.order.pop_front();
-                inner.entries.remove(&front);
-            } else {
+                .get(&key)
+                .is_some_and(|e| e.generation == gen_id);
+            if matches {
+                inner.entries.remove(&key);
                 break;
             }
         }
@@ -106,27 +129,16 @@ pub fn build_courier_router(store: CourierStore) -> Router {
 }
 
 async fn get_health(State(store): State<CourierStore>) -> impl IntoResponse {
-    let (stored, puts_ok, puts_rej, gets_hit) = store
-        .inner
-        .read()
-        .map(|g| {
-            (
-                g.entries.len(),
-                g.puts_accepted,
-                g.puts_rejected,
-                g.gets_hit,
-            )
-        })
-        .unwrap_or((0, 0, 0, 0));
+    let stored = store.inner.read().map(|g| g.entries.len()).unwrap_or(0);
     Json(json!({
         "status": "ok",
         "protocol": "ghostshard-blind-courier-v1",
         "stored_shards": stored,
         "max_shards": store.config.max_shards,
         "ttl_hours": store.config.ttl.as_secs() / 3600,
-        "puts_accepted": puts_ok,
-        "puts_rejected": puts_rej,
-        "gets_hit": gets_hit,
+        "puts_accepted": store.puts_accepted.load(Ordering::Relaxed),
+        "puts_rejected": store.puts_rejected.load(Ordering::Relaxed),
+        "gets_hit": store.gets_hit.load(Ordering::Relaxed),
     }))
 }
 
@@ -137,7 +149,7 @@ async fn put_shard(
     body: Bytes,
 ) -> Response {
     if body.len() != SHARD_WIRE_BYTES {
-        record_reject(&store);
+        store.puts_rejected.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "shard payload must be exact 846 bytes" })),
@@ -146,7 +158,7 @@ async fn put_shard(
     }
 
     let Some(coord_arr) = decode_hex_32(&coord_hex) else {
-        record_reject(&store);
+        store.puts_rejected.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "coordinate must be 64 hex chars" })),
@@ -158,7 +170,7 @@ async fn put_shard(
         .and_then(|v| v.to_str().ok())
         .and_then(decode_hex_32)
     else {
-        record_reject(&store);
+        store.puts_rejected.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "missing or invalid X-GS-VK header" })),
@@ -170,7 +182,7 @@ async fn put_shard(
         .and_then(|v| v.to_str().ok())
         .and_then(decode_hex_64)
     else {
-        record_reject(&store);
+        store.puts_rejected.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "missing or invalid X-GS-Sig header" })),
@@ -181,7 +193,7 @@ async fn put_shard(
     let coord = ShardCoordinate::from_bytes(coord_arr);
     let signable = courier_put_signable(&coord, &body);
     if EphemeralWriteAuth::verify_with_key(&vk_arr, &signable, &sig_arr).is_err() {
-        record_reject(&store);
+        store.puts_rejected.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "ed25519 write signature verification failed" })),
@@ -190,43 +202,47 @@ async fn put_shard(
     }
 
     let now = Instant::now();
-    if let Ok(mut guard) = store.inner.write() {
-        CourierStore::evict_expired(&mut guard, now);
+    let Ok(mut guard) = store.inner.write() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "courier store lock unavailable" })),
+        )
+            .into_response();
+    };
+    CourierStore::evict_expired(&mut guard, now);
 
-        // Prevent third-party overwrite of an already-occupied slot by a different key!
-        if let Some(existing) = guard.entries.get(&coord_arr)
-            && existing.expires_at > now
-            && existing.verifying_key != vk_arr
-        {
-            guard.puts_rejected = guard.puts_rejected.saturating_add(1);
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": "coordinate already claimed by another key" })),
-            )
-                .into_response();
-        }
-
-        if !guard.entries.contains_key(&coord_arr) {
-            while guard.entries.len() >= store.config.max_shards {
-                if let Some(oldest) = guard.order.pop_front() {
-                    guard.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            guard.order.push_back(coord_arr);
-        }
-
-        guard.entries.insert(
-            coord_arr,
-            StoredEntry {
-                verifying_key: vk_arr,
-                blob: body.to_vec(),
-                expires_at: now + store.config.ttl,
-            },
-        );
-        guard.puts_accepted = guard.puts_accepted.saturating_add(1);
+    // Prevent third-party overwrite of an already-occupied slot by a different key!
+    if let Some(existing) = guard.entries.get(&coord_arr)
+        && existing.expires_at > now
+        && existing.verifying_key != vk_arr
+    {
+        store.puts_rejected.fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "coordinate already claimed by another key" })),
+        )
+            .into_response();
     }
+
+    if !guard.entries.contains_key(&coord_arr) {
+        while guard.entries.len() >= store.config.max_shards {
+            CourierStore::evict_oldest_live(&mut guard);
+        }
+    }
+
+    let gen_id = guard.next_generation;
+    guard.next_generation = guard.next_generation.wrapping_add(1).max(1);
+    guard.order.push_back((gen_id, coord_arr));
+    guard.entries.insert(
+        coord_arr,
+        StoredEntry {
+            generation: gen_id,
+            verifying_key: vk_arr,
+            blob: body.to_vec(),
+            expires_at: now + store.config.ttl,
+        },
+    );
+    store.puts_accepted.fetch_add(1, Ordering::Relaxed);
 
     (StatusCode::CREATED, Json(json!({ "stored": true }))).into_response()
 }
@@ -248,25 +264,27 @@ async fn get_shard(
     };
 
     let now = Instant::now();
-    let found = store.inner.write().ok().and_then(|mut guard| {
-        let entry = guard.entries.get(&coord_arr)?;
-        if entry.expires_at <= now {
-            guard.entries.remove(&coord_arr);
-            return None;
-        }
-        if let Some(req_vk) = expected_vk
-            && entry.verifying_key != req_vk
-        {
-            return None;
-        }
-        let blob = entry.blob.clone();
-        let vk_hex = hex::encode(entry.verifying_key);
-        guard.gets_hit = guard.gets_hit.saturating_add(1);
-        Some((blob, vk_hex))
-    });
+    // Concurrent lock-free read hot path (expired entries are ignored and reclaimed on writes).
+    let found = {
+        let Ok(guard) = store.inner.read() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        guard.entries.get(&coord_arr).and_then(|entry| {
+            if entry.expires_at <= now {
+                return None;
+            }
+            if let Some(req_vk) = expected_vk
+                && entry.verifying_key != req_vk
+            {
+                return None;
+            }
+            Some((entry.blob.clone(), hex::encode(entry.verifying_key)))
+        })
+    };
 
     match found {
         Some((blob, vk_hex)) => {
+            store.gets_hit.fetch_add(1, Ordering::Relaxed);
             let mut resp = (StatusCode::OK, blob).into_response();
             let headers = resp.headers_mut();
             headers.insert(
@@ -280,12 +298,6 @@ async fn get_shard(
             resp
         }
         None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-fn record_reject(store: &CourierStore) {
-    if let Ok(mut guard) = store.inner.write() {
-        guard.puts_rejected = guard.puts_rejected.saturating_add(1);
     }
 }
 

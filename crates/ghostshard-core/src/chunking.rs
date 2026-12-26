@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CoreError;
 use crate::kdf;
@@ -71,6 +72,60 @@ impl ContentKind {
     }
 }
 
+/// Sanitizes an untrusted filename on both sender and receiver boundaries:
+/// strips directory components (`/` and `\`), drops ASCII control bytes (`<= 0x1F` / `0x7F`),
+/// rejects `.` and `..`, and truncates safely on a UTF-8 char boundary to `<= MAX_FILENAME_BYTES`.
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && c != '/' && c != '\\')
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    let mut out = cleaned.as_bytes().to_vec();
+    if out.len() > MAX_FILENAME_BYTES {
+        out.truncate(MAX_FILENAME_BYTES);
+        while !out.is_empty() && std::str::from_utf8(&out).is_err() {
+            out.pop();
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    let s = s.trim();
+    if s.is_empty() || s == "." || s == ".." {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Serializable snapshot of one incomplete multi-envelope transfer so clients can persist
+/// partial incoming transfers cleanly across restarts or vault lock/unlock cycles.
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PendingTransferSnapshot {
+    /// Transfer identifier.
+    #[zeroize(skip)]
+    pub transfer_id: [u8; 16],
+    /// Declared payload content type.
+    #[zeroize(skip)]
+    pub kind: ContentKind,
+    /// Total chunks expected.
+    #[zeroize(skip)]
+    pub total_chunks: u16,
+    /// Full expected byte length (`<= MAX_TRANSFER_BYTES`).
+    #[zeroize(skip)]
+    pub total_len: usize,
+    /// Expected full-payload BLAKE3 digest.
+    pub expected_digest: [u8; 32],
+    /// Sanitized optional filename.
+    pub filename: Option<String>,
+    /// Received `(chunk_index, raw_bytes)` pairs.
+    pub chunks: Vec<(u16, Vec<u8>)>,
+}
+
 /// Fully reassembled and integrity-verified application payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledPayload {
@@ -117,19 +172,8 @@ pub fn split_payload_into_envelopes(
     }
 
     let clean_name: Vec<u8> = filename
-        .map(|s| {
-            let trimmed = s.trim();
-            // Strip any path separators so untrusted filenames can never traverse directories.
-            let base = trimmed.rsplit(['/', '\\']).next().unwrap_or_default();
-            let mut out = base.as_bytes().to_vec();
-            if out.len() > MAX_FILENAME_BYTES {
-                out.truncate(MAX_FILENAME_BYTES);
-                while !out.is_empty() && std::str::from_utf8(&out).is_err() {
-                    out.pop();
-                }
-            }
-            out
-        })
+        .and_then(sanitize_filename)
+        .map(|s| s.into_bytes())
         .unwrap_or_default();
 
     let mut transfer_id = [0u8; 16];
@@ -172,6 +216,25 @@ pub fn split_payload_into_envelopes(
     Ok(frames)
 }
 
+fn expected_chunk_count(total_len: usize) -> usize {
+    if total_len == 0 {
+        1
+    } else {
+        total_len.div_ceil(DEFAULT_CHUNK_DATA_BYTES)
+    }
+}
+
+fn expected_chunk_byte_len(total_len: usize, chunk_idx: u16, total_chunks: u16) -> usize {
+    if total_len == 0 {
+        return 0;
+    }
+    if chunk_idx + 1 < total_chunks {
+        DEFAULT_CHUNK_DATA_BYTES
+    } else {
+        total_len.saturating_sub(usize::from(chunk_idx) * DEFAULT_CHUNK_DATA_BYTES)
+    }
+}
+
 struct PendingTransfer {
     kind: ContentKind,
     total_chunks: u16,
@@ -179,6 +242,18 @@ struct PendingTransfer {
     expected_digest: [u8; 32],
     filename: Option<String>,
     chunks: BTreeMap<u16, Vec<u8>>,
+}
+
+impl Drop for PendingTransfer {
+    fn drop(&mut self) {
+        self.expected_digest.zeroize();
+        if let Some(ref mut f) = self.filename {
+            f.zeroize();
+        }
+        for v in self.chunks.values_mut() {
+            v.zeroize();
+        }
+    }
 }
 
 /// Bounded, out-of-order reassembler turning decrypted GhostShard envelopes back into full
@@ -198,6 +273,67 @@ impl ChunkReassembler {
     /// Returns the number of currently incomplete transfers held in memory.
     pub fn pending_count(&self) -> usize {
         self.transfers.len()
+    }
+
+    /// Exports incomplete transfers so an encrypted vault can persist partial multi-chunk progress.
+    pub fn export_pending(&self) -> Vec<PendingTransferSnapshot> {
+        let mut out = Vec::with_capacity(self.order.len());
+        for id in &self.order {
+            if let Some(t) = self.transfers.get(id) {
+                out.push(PendingTransferSnapshot {
+                    transfer_id: *id,
+                    kind: t.kind,
+                    total_chunks: t.total_chunks,
+                    total_len: t.total_len,
+                    expected_digest: t.expected_digest,
+                    filename: t.filename.clone(),
+                    chunks: t.chunks.iter().map(|(&k, v)| (k, v.clone())).collect(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Restores validated incomplete multi-chunk transfers from a persisted vault snapshot.
+    pub fn import_pending(&mut self, snaps: Vec<PendingTransferSnapshot>) {
+        self.transfers.clear();
+        self.order.clear();
+        for snap in snaps.into_iter().take(MAX_INFLIGHT_TRANSFERS) {
+            if snap.total_len > MAX_TRANSFER_BYTES
+                || snap.total_chunks < 2
+                || usize::from(snap.total_chunks) != expected_chunk_count(snap.total_len)
+            {
+                continue;
+            }
+            let sanitized_name = snap.filename.as_deref().and_then(sanitize_filename);
+            let mut chunks = BTreeMap::new();
+            let mut valid = true;
+            for (idx, data) in &snap.chunks {
+                if *idx >= snap.total_chunks
+                    || data.len()
+                        != expected_chunk_byte_len(snap.total_len, *idx, snap.total_chunks)
+                {
+                    valid = false;
+                    break;
+                }
+                chunks.insert(*idx, data.clone());
+            }
+            if !valid || chunks.is_empty() || chunks.len() >= usize::from(snap.total_chunks) {
+                continue;
+            }
+            self.order.push_back(snap.transfer_id);
+            self.transfers.insert(
+                snap.transfer_id,
+                PendingTransfer {
+                    kind: snap.kind,
+                    total_chunks: snap.total_chunks,
+                    total_len: snap.total_len,
+                    expected_digest: snap.expected_digest,
+                    filename: sanitized_name,
+                    chunks,
+                },
+            );
+        }
     }
 
     /// Ingests one decrypted envelope plaintext.
@@ -238,9 +374,11 @@ impl ChunkReassembler {
             envelope_plaintext[62],
         ]));
 
-        if total_chunks == 0
+        // Enforce strict exact chunk count and byte bounds to prevent memory amplification DoS.
+        if total_len > MAX_TRANSFER_BYTES
+            || total_chunks == 0
+            || usize::from(total_chunks) != expected_chunk_count(total_len)
             || chunk_idx >= total_chunks
-            || total_len > MAX_TRANSFER_BYTES
             || name_len > MAX_FILENAME_BYTES
             || CHUNK_FIXED_HEADER_BYTES + name_len > envelope_plaintext.len()
         {
@@ -253,10 +391,12 @@ impl ChunkReassembler {
             None
         } else {
             let s = std::str::from_utf8(name_slice).map_err(|_| CoreError::AuthenticationFailed)?;
-            Some(s.to_string())
+            // Defense-in-depth: strictly sanitize received untrusted wire filenames.
+            sanitize_filename(s)
         };
         let chunk_data = &envelope_plaintext[CHUNK_FIXED_HEADER_BYTES + name_len..];
-        if chunk_data.len() > DEFAULT_CHUNK_DATA_BYTES {
+        let expected_data_len = expected_chunk_byte_len(total_len, chunk_idx, total_chunks);
+        if chunk_data.len() != expected_data_len {
             return Err(CoreError::AuthenticationFailed);
         }
 
@@ -303,6 +443,7 @@ impl ChunkReassembler {
             || entry.total_chunks != total_chunks
             || entry.total_len != total_len
             || entry.expected_digest != expected_digest
+            || entry.filename != filename
         {
             return Err(CoreError::DigestMismatch);
         }
@@ -340,7 +481,7 @@ impl ChunkReassembler {
         Ok(ReassemblyOutcome::Complete(AssembledPayload {
             transfer_id,
             kind: done.kind,
-            filename: done.filename,
+            filename: done.filename.clone(),
             bytes: assembled,
             total_chunks: done.total_chunks,
         }))
@@ -364,9 +505,16 @@ mod tests {
         assert!(frames.iter().all(|f| f.len() <= 918));
 
         let mut reassembler = ChunkReassembler::new();
-        // Deliver out-of-order (reverse order!)
+        // Deliver out-of-order (reverse order!) and verify pending snapshot persistence mid-flight!
         let mut completed = None;
-        for frame in frames.into_iter().rev() {
+        for (i, frame) in frames.into_iter().rev().enumerate() {
+            if i == 3 {
+                let snap = reassembler.export_pending();
+                assert_eq!(snap.len(), 1);
+                let mut restored = ChunkReassembler::new();
+                restored.import_pending(snap);
+                reassembler = restored;
+            }
             match reassembler.ingest(&frame).unwrap() {
                 ReassemblyOutcome::Partial { .. } => {}
                 ReassemblyOutcome::Complete(done) => completed = Some(done),
@@ -378,6 +526,52 @@ mod tests {
         assert_eq!(done.bytes, payload);
         assert_eq!(done.total_chunks, 7);
         assert_eq!(reassembler.pending_count(), 0);
+    }
+
+    #[test]
+    fn reassembler_rejects_inflated_total_chunks_dos_and_sanitizes_untrusted_wire_filenames() {
+        // Craft a malicious frame claiming total_len=0 but total_chunks=65535 with 768B payload!
+        let mut dos_frame = Vec::new();
+        dos_frame.extend_from_slice(CHUNK_FRAME_MAGIC);
+        dos_frame.push(0x01);
+        dos_frame.extend_from_slice(&[0xAA; 16]);
+        dos_frame.extend_from_slice(&0u16.to_be_bytes());
+        dos_frame.extend_from_slice(&u16::MAX.to_be_bytes());
+        dos_frame.extend_from_slice(&0u32.to_be_bytes());
+        dos_frame.extend_from_slice(&kdf::hash32(&[]));
+        dos_frame.extend_from_slice(&0u16.to_be_bytes());
+        dos_frame.extend_from_slice(&[0x41; 768]);
+
+        let mut reassembler = ChunkReassembler::new();
+        assert_eq!(
+            reassembler.ingest(&dos_frame).unwrap_err(),
+            CoreError::AuthenticationFailed
+        );
+        assert_eq!(reassembler.pending_count(), 0);
+
+        // Craft a single-chunk frame carrying a hostile path-traversal + control-char filename!
+        let payload = b"hello";
+        let hostile_name = b"../../.ssh/authorized_keys\r\n";
+        let mut hostile_frame = Vec::new();
+        hostile_frame.extend_from_slice(CHUNK_FRAME_MAGIC);
+        hostile_frame.push(0x05);
+        hostile_frame.extend_from_slice(&[0xBB; 16]);
+        hostile_frame.extend_from_slice(&0u16.to_be_bytes());
+        hostile_frame.extend_from_slice(&1u16.to_be_bytes());
+        hostile_frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        hostile_frame.extend_from_slice(&kdf::hash32(payload));
+        hostile_frame.extend_from_slice(&(hostile_name.len() as u16).to_be_bytes());
+        hostile_frame.extend_from_slice(hostile_name);
+        hostile_frame.extend_from_slice(payload);
+
+        match reassembler.ingest(&hostile_frame).unwrap() {
+            ReassemblyOutcome::Complete(done) => {
+                assert_eq!(done.filename.as_deref(), Some("authorized_keys"));
+            }
+            ReassemblyOutcome::Partial { .. } => panic!("expected complete"),
+        }
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("."), None);
     }
 
     #[test]

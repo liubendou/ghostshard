@@ -52,6 +52,14 @@ impl EphemeralWriteAuth {
         self.bip340_xonly_key
     }
 
+    pub(crate) fn export_seeds(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
+        (
+            *self.signing_seed.as_bytes(),
+            *self.bip340_signing_seed.as_bytes(),
+            self.bip340_xonly_key,
+        )
+    }
+
     /// Signs arbitrary substrate-specific signable bytes (e.g., BEP-44 mutable item buffer) with Ed25519.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         let signing_key = SigningKey::from_bytes(self.signing_seed.as_bytes());

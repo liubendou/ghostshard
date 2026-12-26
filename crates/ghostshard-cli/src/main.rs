@@ -352,6 +352,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             } else {
                 println!("Session File:   {}", state.display());
                 println!("Role:           {:?}", summary.role);
+                println!("Safety Number:  {}", summary.safety_fingerprint);
                 println!(
                     "Threshold:      {}-of-{} (846B uniform shards)",
                     summary.threshold_k, summary.total_n

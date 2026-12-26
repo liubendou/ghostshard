@@ -210,7 +210,7 @@ next_root = derive_raw32(
 | `6` | `4` | `ack_peer_epoch` | Sender's active RX epoch (acknowledges peer's PQ epoch upgrade) |
 | `10` | `8` | `msg_seq` | Sender's monotonic message sequence (must equal `expected_seq`) |
 | `18` | `8` | `sent_unix_secs` | Advisory Unix timestamp (UX display only; never used for key/coord derivation) |
-| `26` | `32` | `header_x25519_pk` | Ephemeral X25519 pubkey (if `flag=0x01`), own receiver X25519 pubkey (if `flag=0x02`), or zeroed (`0x00`) |
+| `26` | `32` | `header_x25519_pk` | Ephemeral X25519 pubkey (`flag=0x01`), or own active receiver X25519 pubkey (`flag=0x00` / `0x02`) |
 | `58` | `4` | `ext_id` | Target peer `ek_id` (`0x01`), advertised own `ek_id` (`0x02`), or `0` (`0x00`) |
 | `62` | `2` | `ext_len` | `0` (`0x00`), `1088` (`0x01`, ML-KEM-768 CT), or `1184` (`0x02`, ML-KEM-768 EK) |
 | `64` | `2` | `pt_len` | Exact byte length of `plaintext` |
@@ -309,8 +309,8 @@ To carry long texts, PNG/WebP/JPEG images, or binary attachments up to `MAX_TRAN
 - **Fetch (`GET /v1/shards/{coord_hex}?vk={vk_hex}`):**
   - Returns `200 OK` + raw `846` bytes (`Cache-Control: no-store`, `X-GS-VK` header) if stored, non-expired, and matching optional `vk`; otherwise `404 Not Found`.
 
-### 8.2 Blind NIP-01 Relay Binding (`blind-relay`)
-- Event kind: `24242` (or configured ephemeral/replaceable kind), signed by the one-time **BIP-340** secp256k1 keypair derived for `(epoch, seq, shard_index)`.
+### 8.2 Blind NIP-01/78 Relay Binding (`blind-relay`)
+- Event kind: `30078` (NIP-78 application-specific replaceable data), signed by the one-time **BIP-340** secp256k1 keypair derived for `(epoch, seq, shard_index)`.
 - Tag `["d", coord_hex]`; `content` = Base64(846-byte shard).
 - Receivers filter by **both** `#d = [coord_hex]` **and** `authors = [ephemeral_schnorr_xonly_hex]` to prevent third-party flooding at a known coordinate.
 

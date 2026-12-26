@@ -1,18 +1,19 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ghostshard_core::{
-    ChunkReassembler, ContentKind, MAX_TRANSFER_BYTES, ReassemblyOutcome, SecretBytes32, Session,
-    SubstrateAdapter, ThresholdConfig, split_payload_into_envelopes,
+    ChunkReassembler, ContentKind, MAX_TRANSFER_BYTES, OutboundMessage, ReassemblyOutcome,
+    SecretBytes32, Session, SubstrateAdapter, ThresholdConfig, sanitize_filename,
+    split_payload_into_envelopes,
 };
 use ghostshard_substrates::{
     BlindCourierAdapter, BlindCourierConfig, BlindRelayConfig, BlindRelayPoolAdapter,
-    LanGossipAdapter, LanGossipConfig, MainlineDhtAdapter, MainlineDhtConfig, PlacementStrategy,
-    RouterConfig, ShardRouter,
+    LanGossipAdapter, LanGossipConfig, MainlineDhtAdapter, MainlineDhtConfig, RouterConfig,
+    ShardRouter,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
@@ -20,9 +21,10 @@ use zeroize::Zeroizing;
 
 use crate::vault::{
     ContactSummaryDto, DeliveryState, MessageDirection, PersistedContact, QueuedOutboxItem,
-    VaultCarrierMode, VaultDirLock, VaultDocument, VaultMessage, VaultTransportConfig,
-    encode_gs2_invite, join_session_from_invite, load_encrypted_vault, random_id_hex,
-    render_qr_data_uri, save_encrypted_vault, vault_exists,
+    UnlockedVaultKey, VaultCarrierMode, VaultDirLock, VaultDocument, VaultMessage,
+    VaultTransportConfig, create_vault_key, encode_gs2_invite, join_session_from_invite,
+    load_encrypted_vault, random_id_hex, render_qr_data_uri, save_encrypted_vault_with_key,
+    vault_exists,
 };
 
 const MAX_MESSAGES_PER_CONTACT: usize = 300;
@@ -65,7 +67,7 @@ pub struct CreatedInviteDto {
 pub struct SendAppMessageRequest {
     /// Payload kind (`text`, `imagepng`, `imagewebp`, `imagejpeg`, `binary`).
     pub kind: ContentKind,
-    /// UTF-8 text body (required for `text`; optional caption for images).
+    /// UTF-8 text body (required for `text`; optional companion caption sent after image).
     #[serde(default)]
     pub text: String,
     /// Optional base64-encoded image/file bytes (`<= 256 KiB` decoded).
@@ -115,17 +117,48 @@ impl LiveContact {
             session: self.session.summary(),
         }
     }
+
+    fn to_persisted(&self, subkey: &SecretBytes32) -> Result<PersistedContact, String> {
+        let sealed = self
+            .session
+            .export_sealed_state_with_key(subkey)
+            .map_err(|e| format!("failed to seal contact session: {e}"))?;
+        Ok(PersistedContact {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            safety_fingerprint: self.safety_fingerprint.clone(),
+            session_sealed_b64: BASE64_STANDARD.encode(sealed),
+            pending_transfers: self.reassembler.export_pending(),
+            unread_count: self.unread_count,
+            messages: self.messages.clone(),
+            outbox: self.outbox.clone(),
+            last_activity_secs: self.last_activity_secs,
+        })
+    }
 }
 
 struct UnlockedVault {
-    passphrase: Zeroizing<Vec<u8>>,
-    session_subkey: Zeroizing<Vec<u8>>,
+    generation: u64,
+    vault_key: UnlockedVaultKey,
+    session_subkey: SecretBytes32,
     display_name: String,
     transport: VaultTransportConfig,
     router: Arc<ShardRouter>,
-    contacts: HashMap<String, LiveContact>,
+    /// Per-contact locks so network I/O on one contact NEVER starves `lock()`, `status()`, or peers.
+    contacts: HashMap<String, Arc<Mutex<LiveContact>>>,
     last_sync_secs: u64,
     last_sync_note: Option<String>,
+}
+
+struct VaultShell {
+    next_generation: u64,
+    unlocked: Option<UnlockedVault>,
+}
+
+#[derive(Default)]
+struct UnlockThrottle {
+    consecutive_failures: u32,
+    blocked_until: Option<Instant>,
 }
 
 /// Multi-contact encrypted messenger runtime managing vault persistence, outbox retries, and live sync.
@@ -134,12 +167,15 @@ pub struct AppRuntime {
     data_dir: PathBuf,
     default_transport: VaultTransportConfig,
     _dir_lock: Arc<VaultDirLock>,
-    inner: Arc<Mutex<Option<UnlockedVault>>>,
+    shell: Arc<Mutex<VaultShell>>,
+    persist_lock: Arc<Mutex<()>>,
+    unlock_throttle: Arc<Mutex<UnlockThrottle>>,
     status_cache: Arc<RwLock<AppStatusDto>>,
+    messages_cache: Arc<RwLock<HashMap<String, Vec<VaultMessage>>>>,
 }
 
 impl AppRuntime {
-    /// Initializes the locked runtime bound exclusively to `data_dir` via an OS advisory lock.
+    /// Initializes the locked runtime bound exclusively to `data_dir` via a non-blocking OS lock.
     pub fn new(data_dir: PathBuf, default_transport: VaultTransportConfig) -> Result<Self, String> {
         let dir_lock = VaultDirLock::acquire(&data_dir)?;
         let initial = AppStatusDto {
@@ -155,8 +191,14 @@ impl AppRuntime {
             data_dir,
             default_transport,
             _dir_lock: Arc::new(dir_lock),
-            inner: Arc::new(Mutex::new(None)),
+            shell: Arc::new(Mutex::new(VaultShell {
+                next_generation: 1,
+                unlocked: None,
+            })),
+            persist_lock: Arc::new(Mutex::new(())),
+            unlock_throttle: Arc::new(Mutex::new(UnlockThrottle::default())),
             status_cache: Arc::new(RwLock::new(initial)),
+            messages_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -165,131 +207,215 @@ impl AppRuntime {
         self.status_cache.read().await.clone()
     }
 
-    async fn refresh_cache_locked(&self, guard: &Option<UnlockedVault>) -> AppStatusDto {
-        let dto = match guard {
-            Some(v) => {
-                let mut contacts: Vec<ContactSummaryDto> =
-                    v.contacts.values().map(LiveContact::to_summary).collect();
-                contacts.sort_by(|a, b| {
-                    b.last_activity_secs
-                        .cmp(&a.last_activity_secs)
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-                AppStatusDto {
-                    vault_exists: true,
-                    unlocked: true,
-                    display_name: v.display_name.clone(),
-                    transport: Some(v.transport.clone()),
-                    contacts,
-                    last_sync_secs: v.last_sync_secs,
-                    last_sync_note: v.last_sync_note.clone(),
-                }
-            }
-            None => AppStatusDto {
-                vault_exists: vault_exists(&self.data_dir),
-                unlocked: false,
-                display_name: String::new(),
-                transport: None,
-                contacts: Vec::new(),
-                last_sync_secs: 0,
-                last_sync_note: None,
-            },
+    /// Strictly read-only, non-blocking message history lookup for `GET /api/contacts/{id}/messages`.
+    pub async fn contact_messages(&self, contact_id: &str) -> Result<Vec<VaultMessage>, String> {
+        let status = self.status_cache.read().await;
+        if !status.unlocked {
+            return Err("vault is locked".into());
+        }
+        drop(status);
+        let cache = self.messages_cache.read().await;
+        cache
+            .get(contact_id)
+            .cloned()
+            .ok_or_else(|| "contact not found".to_string())
+    }
+
+    /// Marks a contact's unread counter as read (`POST /api/contacts/{id}/read`).
+    pub async fn mark_contact_read(&self, contact_id: &str) -> Result<AppStatusDto, String> {
+        let (gen_id, contact_arc) = {
+            let guard = self.shell.lock().await;
+            let vault = guard
+                .unlocked
+                .as_ref()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            let arc = vault
+                .contacts
+                .get(contact_id)
+                .cloned()
+                .ok_or_else(|| "contact not found".to_string())?;
+            (vault.generation, arc)
         };
-        let mut w = self.status_cache.write().await;
-        *w = dto.clone();
-        dto
+
+        let changed = {
+            let mut c = contact_arc.lock().await;
+            let was_unread = c.unread_count > 0;
+            c.unread_count = 0;
+            was_unread
+        };
+        if changed {
+            return self.snapshot_and_persist(gen_id, true).await;
+        }
+        Ok(self.status().await)
     }
 
     /// Creates a brand-new encrypted vault (if none exists) or unlocks the existing `vault.enc`.
+    ///
+    /// Runs memory-hard Argon2id inside `tokio::task::spawn_blocking` with exponential backoff
+    /// after repeated wrong-passphrase attempts.
     pub async fn unlock_or_create(
         &self,
         passphrase: String,
         display_name: Option<String>,
     ) -> Result<AppStatusDto, String> {
-        if passphrase.trim().is_empty() {
+        let pass = Zeroizing::new(passphrase.into_bytes());
+        if pass.iter().all(|b| b.is_ascii_whitespace()) {
             return Err("passphrase cannot be empty".into());
         }
 
-        let exists = vault_exists(&self.data_dir);
-        let (doc, is_new) = if exists {
-            let loaded = load_encrypted_vault(&self.data_dir, passphrase.as_bytes())?;
-            (loaded, false)
-        } else {
-            let clean_name = display_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("GhostShard User")
-                .chars()
-                .take(MAX_NAME_LEN)
-                .collect::<String>();
-            let subkey = SecretBytes32::random().map_err(|e| e.to_string())?;
-            let fresh = VaultDocument {
-                display_name: clean_name,
-                transport: self.default_transport.clone(),
-                session_subkey_hex: hex::encode(subkey.as_bytes()),
-                contacts: Vec::new(),
-            };
-            (fresh, true)
+        // Enforce lightweight unlock failure throttle against local brute force.
+        {
+            let th = self.unlock_throttle.lock().await;
+            if let Some(until) = th.blocked_until
+                && until > Instant::now()
+            {
+                let wait_ms = until.saturating_duration_since(Instant::now()).as_millis();
+                return Err(format!(
+                    "too many failed unlock attempts; retry in {wait_ms} ms"
+                ));
+            }
+        }
+
+        let data_dir = self.data_dir.clone();
+        let default_transport = self.default_transport.clone();
+        let pass_for_blocking = pass.clone();
+        let display_for_blocking = display_name.clone();
+
+        let loaded_res = tokio::task::spawn_blocking(move || {
+            let exists = vault_exists(&data_dir);
+            if exists {
+                let (doc, key) = load_encrypted_vault(&data_dir, &pass_for_blocking)?;
+                Ok::<_, String>((doc, key, false))
+            } else {
+                let clean_name = display_for_blocking
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("GhostShard User")
+                    .chars()
+                    .take(MAX_NAME_LEN)
+                    .collect::<String>();
+                let subkey = SecretBytes32::random().map_err(|e| e.to_string())?;
+                let key = create_vault_key(&pass_for_blocking)?;
+                let fresh = VaultDocument {
+                    display_name: clean_name,
+                    transport: default_transport,
+                    session_subkey_hex: hex::encode(subkey.as_bytes()),
+                    contacts: Vec::new(),
+                };
+                Ok((fresh, key, true))
+            }
+        })
+        .await
+        .map_err(|_| "vault unlock task aborted".to_string())?;
+
+        let (doc, vault_key, is_new) = match loaded_res {
+            Ok(ok) => {
+                let mut th = self.unlock_throttle.lock().await;
+                th.consecutive_failures = 0;
+                th.blocked_until = None;
+                ok
+            }
+            Err(err) => {
+                let mut th = self.unlock_throttle.lock().await;
+                th.consecutive_failures = th.consecutive_failures.saturating_add(1);
+                if th.consecutive_failures >= 3 {
+                    let shift = (th.consecutive_failures - 3).min(4);
+                    let delay_ms = (500u64 << shift).min(5_000);
+                    th.blocked_until = Some(Instant::now() + Duration::from_millis(delay_ms));
+                }
+                return Err(err);
+            }
         };
 
         let router = build_vault_router(&doc.transport).await?;
-        let subkey_bytes = Zeroizing::new(
+        let raw_subkey = Zeroizing::new(
             hex::decode(&doc.session_subkey_hex)
                 .map_err(|_| "corrupted vault subkey".to_string())?,
         );
+        let subkey_arr: [u8; 32] = raw_subkey
+            .as_slice()
+            .try_into()
+            .map_err(|_| "vault subkey must be 32 bytes".to_string())?;
+        let session_subkey = SecretBytes32::from_bytes(subkey_arr);
 
         let mut contacts = HashMap::with_capacity(doc.contacts.len());
-        for pc in doc.contacts {
+        for pc in &doc.contacts {
             let sealed = BASE64_STANDARD
                 .decode(pc.session_sealed_b64.as_bytes())
                 .map_err(|_| "corrupted sealed contact session".to_string())?;
-            let session = Session::import_sealed_state(&sealed, &subkey_bytes)
+            let session = Session::import_sealed_state_with_key(&sealed, &session_subkey)
+                .or_else(|_| Session::import_sealed_state(&sealed, session_subkey.as_bytes()))
                 .map_err(|e| format!("failed to restore contact `{}`: {e}", pc.name))?;
+            let mut reassembler = ChunkReassembler::new();
+            reassembler.import_pending(pc.pending_transfers.clone());
             contacts.insert(
                 pc.id.clone(),
-                LiveContact {
-                    id: pc.id,
-                    name: pc.name,
-                    safety_fingerprint: pc.safety_fingerprint,
+                Arc::new(Mutex::new(LiveContact {
+                    id: pc.id.clone(),
+                    name: pc.name.clone(),
+                    safety_fingerprint: pc.safety_fingerprint.clone(),
                     session,
-                    reassembler: ChunkReassembler::new(),
+                    reassembler,
                     unread_count: pc.unread_count,
-                    messages: pc.messages,
-                    outbox: pc.outbox,
+                    messages: pc.messages.clone(),
+                    outbox: pc.outbox.clone(),
                     last_activity_secs: pc.last_activity_secs,
-                },
+                })),
             );
         }
 
-        let unlocked = UnlockedVault {
-            passphrase: Zeroizing::new(passphrase.into_bytes()),
-            session_subkey: subkey_bytes,
-            display_name: doc.display_name,
-            transport: doc.transport,
-            router,
-            contacts,
+        let gen_id = {
+            let mut guard = self.shell.lock().await;
+            let gen_id = guard.next_generation;
+            guard.next_generation = guard.next_generation.wrapping_add(1).max(1);
+            guard.unlocked = Some(UnlockedVault {
+                generation: gen_id,
+                vault_key,
+                session_subkey,
+                display_name: doc.display_name.clone(),
+                transport: doc.transport.clone(),
+                router,
+                contacts,
+                last_sync_secs: 0,
+                last_sync_note: None,
+            });
+            gen_id
+        };
+
+        self.snapshot_and_persist(gen_id, is_new).await
+    }
+
+    /// Locks the vault immediately (never blocked by in-flight network sync!) and drops all
+    /// live cryptographic sessions, keys, and cached plaintext messages from RAM.
+    pub async fn lock(&self) -> AppStatusDto {
+        let maybe_gen = {
+            let guard = self.shell.lock().await;
+            guard.unlocked.as_ref().map(|v| v.generation)
+        };
+        if let Some(gen_id) = maybe_gen {
+            let _ = self.snapshot_and_persist(gen_id, true).await;
+        }
+        {
+            let mut guard = self.shell.lock().await;
+            guard.unlocked = None;
+        }
+        {
+            let mut mcache = self.messages_cache.write().await;
+            mcache.clear();
+        }
+        let locked_dto = AppStatusDto {
+            vault_exists: vault_exists(&self.data_dir),
+            unlocked: false,
+            display_name: String::new(),
+            transport: None,
+            contacts: Vec::new(),
             last_sync_secs: 0,
             last_sync_note: None,
         };
-
-        if is_new {
-            persist_unlocked(&self.data_dir, &unlocked)?;
-        }
-
-        let mut guard = self.inner.lock().await;
-        *guard = Some(unlocked);
-        Ok(self.refresh_cache_locked(&guard).await)
-    }
-
-    /// Locks the vault and drops all live cryptographic sessions from RAM immediately.
-    pub async fn lock(&self) -> AppStatusDto {
-        let mut guard = self.inner.lock().await;
-        if let Some(ref v) = *guard {
-            let _ = persist_unlocked(&self.data_dir, v);
-        }
-        *guard = None;
-        self.refresh_cache_locked(&guard).await
+        let mut scache = self.status_cache.write().await;
+        *scache = locked_dto.clone();
+        locked_dto
     }
 
     /// Creates a new Initiator contact and returns a 12x compact `gs2:` invite + scannable SVG QR code.
@@ -298,11 +424,6 @@ impl AppRuntime {
         if clean_name.is_empty() {
             return Err("contact name cannot be empty".into());
         }
-
-        let mut guard = self.inner.lock().await;
-        let vault = guard
-            .as_mut()
-            .ok_or_else(|| "vault is locked".to_string())?;
 
         let cfg = ThresholdConfig::default();
         let (session, full_invite) = Session::new_initiator(cfg).map_err(|e| e.to_string())?;
@@ -325,9 +446,17 @@ impl AppRuntime {
             last_activity_secs: now,
         };
         let summary = contact.to_summary();
-        vault.contacts.insert(id, contact);
-        persist_unlocked(&self.data_dir, vault)?;
-        let _ = self.refresh_cache_locked(&guard).await;
+
+        let gen_id = {
+            let mut guard = self.shell.lock().await;
+            let vault = guard
+                .unlocked
+                .as_mut()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            vault.contacts.insert(id, Arc::new(Mutex::new(contact)));
+            vault.generation
+        };
+        let _ = self.snapshot_and_persist(gen_id, true).await?;
 
         Ok(CreatedInviteDto {
             contact: summary,
@@ -348,11 +477,6 @@ impl AppRuntime {
             return Err("contact name cannot be empty".into());
         }
 
-        let mut guard = self.inner.lock().await;
-        let vault = guard
-            .as_mut()
-            .ok_or_else(|| "vault is locked".to_string())?;
-
         let cfg = ThresholdConfig::default();
         let session = join_session_from_invite(&invite, cfg)?;
         let safety_fingerprint = session.safety_fingerprint().to_string();
@@ -371,41 +495,33 @@ impl AppRuntime {
             last_activity_secs: now,
         };
         let summary = contact.to_summary();
-        vault.contacts.insert(id, contact);
-        persist_unlocked(&self.data_dir, vault)?;
-        let _ = self.refresh_cache_locked(&guard).await;
-        Ok(summary)
-    }
 
-    /// Returns a contact's message history and clears its unread badge.
-    pub async fn contact_messages(&self, contact_id: &str) -> Result<Vec<VaultMessage>, String> {
-        let mut guard = self.inner.lock().await;
-        let vault = guard
-            .as_mut()
-            .ok_or_else(|| "vault is locked".to_string())?;
-        let contact = vault
-            .contacts
-            .get_mut(contact_id)
-            .ok_or_else(|| "contact not found".to_string())?;
-        let changed = contact.unread_count > 0;
-        contact.unread_count = 0;
-        let msgs = contact.messages.clone();
-        if changed {
-            persist_unlocked(&self.data_dir, vault)?;
-            let _ = self.refresh_cache_locked(&guard).await;
-        }
-        Ok(msgs)
+        let gen_id = {
+            let mut guard = self.shell.lock().await;
+            let vault = guard
+                .unlocked
+                .as_mut()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            vault.contacts.insert(id, Arc::new(Mutex::new(contact)));
+            vault.generation
+        };
+        let _ = self.snapshot_and_persist(gen_id, true).await?;
+        Ok(summary)
     }
 
     /// Encrypts, transparently chunks (`<= 256 KiB` text or image), and dispatches a message to `contact_id`.
     ///
-    /// If carriers are temporarily offline, the remaining chunks are persisted into the contact's
-    /// encrypted offline Outbox for automatic background retry without losing user input.
+    /// Seals each chunk ONCE before dispatch; if carriers are temporarily offline, the exact
+    /// already-sealed `OutboundMessage` is saved in the encrypted Outbox so retries are 100%
+    /// idempotent without ever rolling back `Session` or re-sealing `(epoch, seq)`!
     pub async fn send_message(
         &self,
         contact_id: &str,
         req: SendAppMessageRequest,
     ) -> Result<Vec<VaultMessage>, String> {
+        let clean_filename = req.filename.as_deref().and_then(sanitize_filename);
+        let mut companion_caption: Option<String> = None;
+
         let (raw_bytes, media_b64, media_mime, display_text) = match req.kind {
             ContentKind::Text => {
                 if req.text.trim().is_empty() {
@@ -432,101 +548,81 @@ impl AppRuntime {
                         MAX_TRANSFER_BYTES
                     ));
                 }
+                if !req.text.trim().is_empty() {
+                    if req.text.len() > MAX_TRANSFER_BYTES {
+                        return Err("caption exceeds 256 KiB limit".into());
+                    }
+                    companion_caption = Some(req.text);
+                }
                 (
                     bytes,
                     Some(b64.to_string()),
                     Some(kind.mime_type().to_string()),
-                    req.text,
+                    String::new(),
                 )
             }
         };
 
-        let frames = split_payload_into_envelopes(req.kind, &raw_bytes, req.filename.as_deref())
+        let frames = split_payload_into_envelopes(req.kind, &raw_bytes, clean_filename.as_deref())
             .map_err(|e| e.to_string())?;
-        let total_chunks = frames.len() as u16;
-        let now = unix_now();
-        let msg_id = random_id_hex()?;
 
-        let mut guard = self.inner.lock().await;
-        let vault = guard
-            .as_mut()
-            .ok_or_else(|| "vault is locked".to_string())?;
-        let router = Arc::clone(&vault.router);
-        let contact = vault
-            .contacts
-            .get_mut(contact_id)
-            .ok_or_else(|| "contact not found".to_string())?;
+        // Briefly lock outer shell to extract per-contact lock & router, then RELEASE before network I/O!
+        let (gen_id, router, subkey, contact_arc) = {
+            let guard = self.shell.lock().await;
+            let vault = guard
+                .unlocked
+                .as_ref()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            let arc = vault
+                .contacts
+                .get(contact_id)
+                .cloned()
+                .ok_or_else(|| "contact not found".to_string())?;
+            (
+                vault.generation,
+                Arc::clone(&vault.router),
+                vault.session_subkey.clone(),
+                arc,
+            )
+        };
 
-        let mut remaining_frames = Vec::new();
-        let mut last_epoch = contact.session.tx_epoch();
-        let mut min_stored = usize::MAX;
-        let mut failure_note: Option<String> = None;
+        let out_msgs = {
+            let mut contact = contact_arc.lock().await;
+            dispatch_frames_into_contact(
+                &mut contact,
+                &router,
+                &subkey,
+                req.kind,
+                frames,
+                display_text,
+                media_b64,
+                media_mime,
+                clean_filename,
+            )
+            .await?;
 
-        for (idx, frame) in frames.iter().enumerate() {
-            if !remaining_frames.is_empty() {
-                remaining_frames.push(BASE64_STANDARD.encode(frame));
-                continue;
+            // If user typed a caption alongside an image, also send it as a real encrypted text message!
+            if let Some(caption) = companion_caption {
+                let cap_frames =
+                    split_payload_into_envelopes(ContentKind::Text, caption.as_bytes(), None)
+                        .map_err(|e| e.to_string())?;
+                dispatch_frames_into_contact(
+                    &mut contact,
+                    &router,
+                    &subkey,
+                    ContentKind::Text,
+                    cap_frames,
+                    caption,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
             }
-            // Snapshot before attempting send so a failed dispatch never burns a sequence slot!
-            let backup_session = contact
-                .session
-                .clone_in_memory()
-                .map_err(|e| e.to_string())?;
-            match router.send_message(&mut contact.session, frame, now).await {
-                Ok(report) => {
-                    last_epoch = report.epoch;
-                    min_stored = min_stored.min(report.stored_count);
-                }
-                Err(err) => {
-                    contact.session = backup_session;
-                    failure_note =
-                        Some(format!("queued at chunk {}/{total_chunks}: {err}", idx + 1));
-                    remaining_frames.push(BASE64_STANDARD.encode(frame));
-                }
-            }
-        }
+            contact.messages.clone()
+        };
 
-        let delivered = remaining_frames.is_empty();
-        if !delivered {
-            contact.outbox.push(QueuedOutboxItem {
-                message_id: msg_id.clone(),
-                remaining_frames_b64: remaining_frames,
-                total_chunks,
-                attempts: 1,
-            });
-        }
-
-        contact.messages.push(VaultMessage {
-            id: msg_id,
-            direction: MessageDirection::Outbound,
-            delivery: if delivered {
-                DeliveryState::Delivered
-            } else {
-                DeliveryState::Queued
-            },
-            kind: req.kind,
-            text: display_text,
-            media_base64: media_b64,
-            media_mime,
-            filename: req.filename,
-            timestamp_secs: now,
-            chunk_count: total_chunks,
-            epoch: last_epoch,
-            shards_confirmed: if min_stored == usize::MAX {
-                0
-            } else {
-                min_stored
-            },
-            retry_note: failure_note,
-        });
-        while contact.messages.len() > MAX_MESSAGES_PER_CONTACT {
-            contact.messages.remove(0);
-        }
-        contact.last_activity_secs = now;
-
-        let out_msgs = contact.messages.clone();
-        persist_unlocked(&self.data_dir, vault)?;
-        let _ = self.refresh_cache_locked(&guard).await;
+        let _ = self.snapshot_and_persist(gen_id, true).await?;
         Ok(out_msgs)
     }
 
@@ -536,67 +632,116 @@ impl AppRuntime {
         transport: VaultTransportConfig,
     ) -> Result<AppStatusDto, String> {
         let router = build_vault_router(&transport).await?;
-        let mut guard = self.inner.lock().await;
-        let vault = guard
-            .as_mut()
-            .ok_or_else(|| "vault is locked".to_string())?;
-        vault.transport = transport;
-        vault.router = router;
-        persist_unlocked(&self.data_dir, vault)?;
-        Ok(self.refresh_cache_locked(&guard).await)
+        let gen_id = {
+            let mut guard = self.shell.lock().await;
+            let vault = guard
+                .unlocked
+                .as_mut()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            vault.transport = transport;
+            vault.router = router;
+            vault.generation
+        };
+        self.snapshot_and_persist(gen_id, true).await
     }
 
-    /// Executes one full sync pass: retries queued offline Outbox items AND polls carriers for all contacts.
+    /// Executes one full non-blocking sync pass: retries queued offline Outbox items idempotently
+    /// AND polls carriers for all contacts without holding the global vault lock during network I/O!
     pub async fn sync_now(&self) -> Result<AppStatusDto, String> {
-        let mut guard = self.inner.lock().await;
-        let Some(vault) = guard.as_mut() else {
-            return Ok(self.refresh_cache_locked(&guard).await);
+        let (gen_id, router, subkey, contact_arcs) = {
+            let guard = self.shell.lock().await;
+            let Some(vault) = guard.unlocked.as_ref() else {
+                return Ok(self.status().await);
+            };
+            (
+                vault.generation,
+                Arc::clone(&vault.router),
+                vault.session_subkey.clone(),
+                vault.contacts.values().cloned().collect::<Vec<_>>(),
+            )
         };
 
-        let router = Arc::clone(&vault.router);
         let now = unix_now();
         let mut dirty = false;
         let mut new_received = 0usize;
         let mut flushed_outbox = 0usize;
 
-        for contact in vault.contacts.values_mut() {
-            // 1. Flush any queued offline outbox items automatically.
+        for contact_arc in contact_arcs {
+            // Skip any contact currently busy with an interactive user `send_message` call.
+            let Ok(mut contact) = contact_arc.try_lock() else {
+                continue;
+            };
+
+            // 1. Flush queued offline outbox items IDEMPOTENTLY (re-dispatching exact sealed OutboundMessage!).
             if !contact.outbox.is_empty() {
+                let pending_outbox = std::mem::take(&mut contact.outbox);
                 let mut still_queued = Vec::new();
-                for mut item in contact.outbox.drain(..) {
+                for mut item in pending_outbox {
                     item.attempts = item.attempts.saturating_add(1);
-                    let mut remaining = Vec::new();
                     let mut min_stored = usize::MAX;
                     let mut last_epoch = contact.session.tx_epoch();
-                    let mut last_err = None;
+                    let mut last_err: Option<String> = None;
 
-                    for b64 in &item.remaining_frames_b64 {
-                        if !remaining.is_empty() {
-                            remaining.push(b64.clone());
-                            continue;
-                        }
-                        let Ok(frame) = BASE64_STANDARD.decode(b64.as_bytes()) else {
-                            continue;
-                        };
-                        let Ok(backup) = contact.session.clone_in_memory() else {
-                            remaining.push(b64.clone());
-                            continue;
-                        };
-                        match router.send_message(&mut contact.session, &frame, now).await {
-                            Ok(rep) => {
-                                last_epoch = rep.epoch;
-                                min_stored = min_stored.min(rep.stored_count);
+                    // 1a. First retry the already-sealed in-flight OutboundMessage if present!
+                    let cfg = contact.session.config();
+                    if let Some(ref sealed_b64) = item.pending_outbound_b64 {
+                        match BASE64_STANDARD
+                            .decode(sealed_b64.as_bytes())
+                            .ok()
+                            .and_then(|raw| OutboundMessage::open_from_outbox(&raw, &subkey).ok())
+                        {
+                            Some(outbound) => match router.dispatch_outbound(outbound, cfg).await {
+                                Ok(rep) => {
+                                    last_epoch = rep.epoch;
+                                    min_stored = min_stored.min(rep.stored_count);
+                                    item.pending_outbound_b64 = None;
+                                    dirty = true;
+                                }
+                                Err(err) => {
+                                    last_err = Some(err.to_string());
+                                }
+                            },
+                            None => {
+                                item.pending_outbound_b64 = None;
                                 dirty = true;
-                            }
-                            Err(err) => {
-                                contact.session = backup;
-                                last_err = Some(err.to_string());
-                                remaining.push(b64.clone());
                             }
                         }
                     }
 
-                    if remaining.is_empty() {
+                    // 1b. If in-flight chunk succeeded, seal & dispatch remaining frames one by one!
+                    if item.pending_outbound_b64.is_none() && last_err.is_none() {
+                        let mut next_remaining = Vec::new();
+                        for b64 in &item.remaining_frames_b64 {
+                            if item.pending_outbound_b64.is_some() {
+                                next_remaining.push(b64.clone());
+                                continue;
+                            }
+                            let Ok(frame) = BASE64_STANDARD.decode(b64.as_bytes()) else {
+                                continue;
+                            };
+                            let Ok(outbound) = contact.session.seal_message(&frame, now) else {
+                                next_remaining.push(b64.clone());
+                                continue;
+                            };
+                            dirty = true;
+                            match router.dispatch_outbound(outbound.clone(), cfg).await {
+                                Ok(rep) => {
+                                    last_epoch = rep.epoch;
+                                    min_stored = min_stored.min(rep.stored_count);
+                                }
+                                Err(err) => {
+                                    last_err = Some(err.to_string());
+                                    if let Ok(sealed) = outbound.seal_for_outbox(&subkey) {
+                                        item.pending_outbound_b64 =
+                                            Some(BASE64_STANDARD.encode(sealed));
+                                    }
+                                }
+                            }
+                        }
+                        item.remaining_frames_b64 = next_remaining;
+                    }
+
+                    if item.pending_outbound_b64.is_none() && item.remaining_frames_b64.is_empty() {
                         flushed_outbox += 1;
                         if let Some(m) = contact
                             .messages
@@ -611,7 +756,6 @@ impl AppRuntime {
                             m.retry_note = None;
                         }
                     } else {
-                        item.remaining_frames_b64 = remaining;
                         if let Some(m) = contact
                             .messages
                             .iter_mut()
@@ -625,7 +769,7 @@ impl AppRuntime {
                 contact.outbox = still_queued;
             }
 
-            // 2. Poll carriers for incoming messages (loop while messages arrive to drain multi-chunk bursts!).
+            // 2. Poll carriers for incoming messages (bounded drain per tick; partial transfers persist!).
             for _ in 0..24 {
                 let Ok(poll) = router.poll_receive(&mut contact.session).await else {
                     break;
@@ -663,7 +807,8 @@ impl AppRuntime {
                             media_base64: media_b64,
                             media_mime,
                             filename: payload.filename,
-                            timestamp_secs: msg.sent_unix_secs.max(now),
+                            // Clamp untrusted peer timestamp to `<= now` to prevent future spoofing!
+                            timestamp_secs: msg.sent_unix_secs.min(now),
                             chunk_count: payload.total_chunks,
                             epoch: msg.epoch,
                             shards_confirmed: msg.used_shard_indices.len(),
@@ -680,117 +825,293 @@ impl AppRuntime {
             }
         }
 
-        vault.last_sync_secs = now;
-        vault.last_sync_note = Some(format!(
-            "received={new_received}, flushed_outbox={flushed_outbox}"
-        ));
-        if dirty {
-            persist_unlocked(&self.data_dir, vault)?;
+        // Update sync metadata only if vault has not been locked/rotated mid-flight.
+        {
+            let mut guard = self.shell.lock().await;
+            if let Some(vault) = guard.unlocked.as_mut()
+                && vault.generation == gen_id
+            {
+                vault.last_sync_secs = now;
+                vault.last_sync_note = Some(format!(
+                    "received={new_received}, flushed_outbox={flushed_outbox}"
+                ));
+            } else {
+                return Ok(self.status().await);
+            }
         }
-        Ok(self.refresh_cache_locked(&guard).await)
+
+        self.snapshot_and_persist(gen_id, dirty).await
+    }
+
+    async fn snapshot_and_persist(
+        &self,
+        expected_gen: u64,
+        write_disk: bool,
+    ) -> Result<AppStatusDto, String> {
+        let _persist_guard = self.persist_lock.lock().await;
+
+        let (vault_key, subkey, display_name, transport, last_sync_secs, last_sync_note, arcs) = {
+            let guard = self.shell.lock().await;
+            let Some(vault) = guard.unlocked.as_ref() else {
+                return Ok(self.status().await);
+            };
+            if vault.generation != expected_gen {
+                return Ok(self.status().await);
+            }
+            (
+                vault.vault_key.clone(),
+                vault.session_subkey.clone(),
+                vault.display_name.clone(),
+                vault.transport.clone(),
+                vault.last_sync_secs,
+                vault.last_sync_note.clone(),
+                vault.contacts.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        let mut persisted_contacts = Vec::with_capacity(arcs.len());
+        let mut summaries = Vec::with_capacity(arcs.len());
+        let mut msg_map = HashMap::with_capacity(arcs.len());
+
+        for arc in arcs {
+            let c = arc.lock().await;
+            if write_disk {
+                persisted_contacts.push(c.to_persisted(&subkey)?);
+            }
+            summaries.push(c.to_summary());
+            msg_map.insert(c.id.clone(), c.messages.clone());
+        }
+
+        summaries.sort_by(|a, b| {
+            b.last_activity_secs
+                .cmp(&a.last_activity_secs)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        // Re-check vault generation before writing disk / updating caches so a concurrent `lock()`
+        // always wins cleanly without leaving plaintext in RAM caches.
+        {
+            let guard = self.shell.lock().await;
+            if guard
+                .unlocked
+                .as_ref()
+                .is_none_or(|v| v.generation != expected_gen)
+            {
+                return Ok(self.status().await);
+            }
+        }
+
+        if write_disk {
+            let doc = VaultDocument {
+                display_name: display_name.clone(),
+                transport: transport.clone(),
+                session_subkey_hex: hex::encode(subkey.as_bytes()),
+                contacts: persisted_contacts,
+            };
+            save_encrypted_vault_with_key(&self.data_dir, &doc, &vault_key)?;
+        }
+
+        let dto = AppStatusDto {
+            vault_exists: true,
+            unlocked: true,
+            display_name,
+            transport: Some(transport),
+            contacts: summaries,
+            last_sync_secs,
+            last_sync_note,
+        };
+        {
+            let mut mcache = self.messages_cache.write().await;
+            *mcache = msg_map;
+        }
+        {
+            let mut scache = self.status_cache.write().await;
+            *scache = dto.clone();
+        }
+        Ok(dto)
     }
 }
 
-fn persist_unlocked(data_dir: &Path, vault: &UnlockedVault) -> Result<(), String> {
-    let mut contacts = Vec::with_capacity(vault.contacts.len());
-    for c in vault.contacts.values() {
-        let sealed = c
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_frames_into_contact(
+    contact: &mut LiveContact,
+    router: &ShardRouter,
+    subkey: &SecretBytes32,
+    kind: ContentKind,
+    frames: Vec<Vec<u8>>,
+    display_text: String,
+    media_b64: Option<String>,
+    media_mime: Option<String>,
+    filename: Option<String>,
+) -> Result<(), String> {
+    let total_chunks = frames.len() as u16;
+    let now = unix_now();
+    let msg_id = random_id_hex()?;
+
+    let mut pending_outbound_b64: Option<String> = None;
+    let mut remaining_frames: Vec<String> = Vec::new();
+    let mut last_epoch = contact.session.tx_epoch();
+    let mut min_stored = usize::MAX;
+    let mut failure_note: Option<String> = None;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        if pending_outbound_b64.is_some() {
+            remaining_frames.push(BASE64_STANDARD.encode(frame));
+            continue;
+        }
+        // Seal ONCE — never roll back Session on QuorumNotMet!
+        let cfg = contact.session.config();
+        let outbound = contact
             .session
-            .export_sealed_state(&vault.session_subkey)
-            .map_err(|e| format!("failed to seal contact session: {e}"))?;
-        contacts.push(PersistedContact {
-            id: c.id.clone(),
-            name: c.name.clone(),
-            safety_fingerprint: c.safety_fingerprint.clone(),
-            session_sealed_b64: BASE64_STANDARD.encode(sealed),
-            unread_count: c.unread_count,
-            messages: c.messages.clone(),
-            outbox: c.outbox.clone(),
-            last_activity_secs: c.last_activity_secs,
+            .seal_message(frame, now)
+            .map_err(|e| e.to_string())?;
+        match router.dispatch_outbound(outbound.clone(), cfg).await {
+            Ok(report) => {
+                last_epoch = report.epoch;
+                min_stored = min_stored.min(report.stored_count);
+            }
+            Err(err) => {
+                let sealed_outbox = outbound
+                    .seal_for_outbox(subkey)
+                    .map_err(|e| format!("failed to seal outbox chunk: {e}"))?;
+                pending_outbound_b64 = Some(BASE64_STANDARD.encode(sealed_outbox));
+                failure_note = Some(format!("queued at chunk {}/{total_chunks}: {err}", idx + 1));
+            }
+        }
+    }
+
+    let delivered = pending_outbound_b64.is_none() && remaining_frames.is_empty();
+    if !delivered {
+        contact.outbox.push(QueuedOutboxItem {
+            message_id: msg_id.clone(),
+            pending_outbound_b64,
+            remaining_frames_b64: remaining_frames,
+            total_chunks,
+            attempts: 1,
         });
     }
-    let doc = VaultDocument {
-        display_name: vault.display_name.clone(),
-        transport: vault.transport.clone(),
-        session_subkey_hex: hex::encode(vault.session_subkey.as_slice()),
-        contacts,
-    };
-    save_encrypted_vault(data_dir, &doc, &vault.passphrase)
+
+    contact.messages.push(VaultMessage {
+        id: msg_id,
+        direction: MessageDirection::Outbound,
+        delivery: if delivered {
+            DeliveryState::Delivered
+        } else {
+            DeliveryState::Queued
+        },
+        kind,
+        text: display_text,
+        media_base64: media_b64,
+        media_mime,
+        filename,
+        timestamp_secs: now,
+        chunk_count: total_chunks,
+        epoch: last_epoch,
+        shards_confirmed: if min_stored == usize::MAX {
+            0
+        } else {
+            min_stored
+        },
+        retry_note: failure_note,
+    });
+    while contact.messages.len() > MAX_MESSAGES_PER_CONTACT {
+        contact.messages.remove(0);
+    }
+    contact.last_activity_secs = now;
+    Ok(())
 }
 
-async fn build_vault_router(cfg: &VaultTransportConfig) -> Result<Arc<ShardRouter>, String> {
-    let mut substrates: Vec<Arc<dyn SubstrateAdapter>> = Vec::new();
-    match cfg.mode {
+async fn build_vault_router(transport: &VaultTransportConfig) -> Result<Arc<ShardRouter>, String> {
+    let mut adapters: Vec<Arc<dyn SubstrateAdapter>> = Vec::new();
+    let courier_urls: Vec<String> = transport
+        .courier_urls
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let relay_urls: Vec<String> = transport
+        .relay_urls
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    match transport.mode {
         VaultCarrierMode::Live => {
-            let dht = Arc::new(
-                MainlineDhtAdapter::new(MainlineDhtConfig {
-                    bootstrap_nodes: None,
-                    bind_address: None,
-                    put_timeout: Duration::from_secs(6),
-                    get_timeout: Duration::from_secs(6),
-                    max_candidates: 8,
+            // Skip direct UDP BitTorrent DHT when user explicitly configured a SOCKS5/Tor proxy
+            // so outbound UDP packets never bypass Tor and leak the real host IP!
+            let tor_socks_active = std::env::var("GHOSTSHARD_SOCKS5_PROXY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            if !tor_socks_active
+                && let Ok(dht) = MainlineDhtAdapter::new(MainlineDhtConfig::default())
+            {
+                adapters.push(Arc::new(dht));
+            }
+            let rcfg = if relay_urls.is_empty() {
+                BlindRelayConfig::default()
+            } else {
+                BlindRelayConfig {
+                    relay_urls,
+                    ..Default::default()
+                }
+            };
+            let relay = BlindRelayPoolAdapter::new(rcfg).map_err(|e| e.to_string())?;
+            adapters.push(Arc::new(relay));
+            if !courier_urls.is_empty() {
+                let courier = BlindCourierAdapter::new(BlindCourierConfig {
+                    endpoints: courier_urls,
+                    io_timeout: Duration::from_secs(6),
                 })
-                .map_err(|e| e.to_string())?,
-            );
-            let _ = dht.wait_bootstrapped(Duration::from_secs(3)).await;
-            substrates.push(dht);
-            if !cfg.relay_urls.is_empty() {
-                let relays = Arc::new(
-                    BlindRelayPoolAdapter::new(BlindRelayConfig {
-                        relay_urls: cfg.relay_urls.clone(),
-                        ..Default::default()
-                    })
-                    .map_err(|e| e.to_string())?,
-                );
-                substrates.push(relays);
+                .map_err(|e| e.to_string())?;
+                adapters.push(Arc::new(courier));
             }
         }
         VaultCarrierMode::RelayOnly => {
-            let relays = Arc::new(
-                BlindRelayPoolAdapter::new(BlindRelayConfig {
-                    relay_urls: cfg.relay_urls.clone(),
+            let rcfg = if relay_urls.is_empty() {
+                BlindRelayConfig::default()
+            } else {
+                BlindRelayConfig {
+                    relay_urls,
                     ..Default::default()
+                }
+            };
+            let relay = BlindRelayPoolAdapter::new(rcfg).map_err(|e| e.to_string())?;
+            adapters.push(Arc::new(relay));
+            if !courier_urls.is_empty() {
+                let courier = BlindCourierAdapter::new(BlindCourierConfig {
+                    endpoints: courier_urls,
+                    io_timeout: Duration::from_secs(6),
                 })
-                .map_err(|e| e.to_string())?,
-            );
-            substrates.push(relays);
+                .map_err(|e| e.to_string())?;
+                adapters.push(Arc::new(courier));
+            }
         }
-        VaultCarrierMode::Lan => {
-            let lan = Arc::new(
-                LanGossipAdapter::new(LanGossipConfig::default()).map_err(|e| e.to_string())?,
-            );
-            substrates.push(lan);
-        }
-        VaultCarrierMode::Courier => {}
-    }
-
-    if !cfg.courier_urls.is_empty() {
-        let courier = Arc::new(
-            BlindCourierAdapter::new(BlindCourierConfig {
-                endpoints: cfg.courier_urls.clone(),
+        VaultCarrierMode::Courier => {
+            if courier_urls.is_empty() {
+                return Err("courier mode requires at least one Blind Courier URL".into());
+            }
+            let courier = BlindCourierAdapter::new(BlindCourierConfig {
+                endpoints: courier_urls,
                 io_timeout: Duration::from_secs(6),
             })
-            .map_err(|e| e.to_string())?,
-        );
-        substrates.push(courier);
+            .map_err(|e| e.to_string())?;
+            adapters.push(Arc::new(courier));
+        }
+        VaultCarrierMode::Lan => {
+            let lan =
+                LanGossipAdapter::new(LanGossipConfig::default()).map_err(|e| e.to_string())?;
+            adapters.push(Arc::new(lan));
+        }
     }
 
-    if substrates.is_empty() {
-        return Err(
-            "at least one active carrier (courier URL, relay URL, or LAN) is required".into(),
-        );
-    }
-
-    let router = ShardRouter::new(
-        substrates,
-        RouterConfig {
-            put_timeout: Duration::from_secs(8),
-            get_timeout: Duration::from_secs(6),
-            post_quorum_grace: Duration::from_millis(200),
-            placement: PlacementStrategy::BalancedHeterogeneous,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let rcfg = RouterConfig {
+        put_timeout: Duration::from_secs(8),
+        get_timeout: Duration::from_secs(6),
+        post_quorum_grace: Duration::from_millis(250),
+        ..RouterConfig::default()
+    };
+    let router = ShardRouter::new(adapters, rcfg).map_err(|e| e.to_string())?;
     Ok(Arc::new(router))
 }
 

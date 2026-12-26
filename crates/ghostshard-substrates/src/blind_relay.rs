@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::proxy::{connect_tcp_through_env_proxy, parse_endpoint_url};
+use crate::proxy::{AllowedSchemes, connect_tcp_through_env_proxy, parse_endpoint_url};
 
 /// NIP-78 parameterized replaceable event kind used for overwrite-immune blind shard drops.
 pub const BLIND_RELAY_EVENT_KIND: u16 = 30078;
@@ -56,11 +56,6 @@ impl Default for BlindRelayConfig {
     }
 }
 
-/// Zero-registration, rotating public NIP-01 WebSocket blind-wall pool adapter.
-///
-/// Every shard write uses a fresh disposable BIP-340 Schnorr keypair (`kind: 30078`, `#d` tag set to
-/// the one-time hopping coordinate hex) so no static identity appears on any relay and strangers
-/// cannot overwrite honest shards via `d`-tag collision. Supports two-tier deterministic rendezvous
 #[derive(Default)]
 struct RelayHealthEntry {
     consecutive_failures: u32,
@@ -69,19 +64,27 @@ struct RelayHealthEntry {
 
 type RelayHealthMap = Arc<RwLock<HashMap<String, RelayHealthEntry>>>;
 
-/// failover, dynamic health demotion, and SOCKS5/Tor + HTTP CONNECT proxy traversal.
+/// Zero-registration, rotating public NIP-01/78 WebSocket blind-wall pool adapter.
+///
+/// Every shard write uses a fresh disposable BIP-340 Schnorr keypair (`kind: 30078`, `#d` tag set to
+/// the one-time hopping coordinate hex) so no static identity appears on any relay and strangers
+/// cannot overwrite honest shards via `d`-tag collision. Supports two-tier deterministic rendezvous
+/// failover, intra-set health demotion, and SOCKS5/Tor + HTTP CONNECT proxy traversal.
 pub struct BlindRelayPoolAdapter {
     config: BlindRelayConfig,
     health: RelayHealthMap,
 }
 
 impl BlindRelayPoolAdapter {
-    /// Creates a new blind relay pool adapter after validating non-empty relay configuration.
+    /// Creates a new blind relay pool adapter after validating non-empty `ws://`/`wss://` URLs.
     pub fn new(config: BlindRelayConfig) -> Result<Self, SubstrateError> {
         if config.relay_urls.is_empty() {
             return Err(SubstrateError::TransportUnavailable(
                 "blind relay pool requires at least one relay url".into(),
             ));
+        }
+        for url in &config.relay_urls {
+            let _ = parse_endpoint_url(url, AllowedSchemes::WsOnly)?;
         }
         // Install pure-Rust `ring` provider once for outer TLS transport.
         // Inner GhostShard payloads already enforce FIPS 203 ML-KEM-768 + X25519 end-to-end.
@@ -93,29 +96,51 @@ impl BlindRelayPoolAdapter {
         })
     }
 
-    /// Deterministically ranks all configured relays via BLAKE3 rendezvous hashing, automatically
-    /// demoting relays currently in failure cooldown behind healthy relays.
+    /// Deterministically picks the `2 * fanout` rendezvous candidate set via BLAKE3 hashing
+    /// (guaranteeing sender/receiver convergence regardless of local health state!), then orders
+    /// healthy candidates ahead of locally demoted ones *within* that rendezvous window.
     pub fn rank_relays(&self, route_seed: &[u8; 32]) -> Vec<String> {
-        let now = Instant::now();
-        let health_guard = self.health.read().ok();
-        let mut ranked: Vec<(u8, [u8; 32], &String)> = self
+        let mut deterministic: Vec<([u8; 32], &String)> = self
             .config
             .relay_urls
             .iter()
             .map(|url| {
-                let demoted = health_guard
-                    .as_ref()
-                    .and_then(|map| map.get(url))
-                    .and_then(|h| h.demoted_until)
-                    .is_some_and(|until| until > now);
                 let mut hasher = blake3::Hasher::new_derive_key(RENDEZVOUS_DOMAIN);
                 hasher.update(route_seed);
                 hasher.update(url.as_bytes());
-                (u8::from(demoted), *hasher.finalize().as_bytes(), url)
+                (*hasher.finalize().as_bytes(), url)
             })
             .collect();
-        ranked.sort_by_key(|a| (a.0, a.1));
-        ranked.into_iter().map(|(_, _, url)| url.clone()).collect()
+        deterministic.sort_by_key(|a| a.0);
+
+        let fanout = self.config.fanout_per_shard.max(1);
+        let window_end = (fanout * 2).min(deterministic.len());
+        let now = Instant::now();
+        let health_guard = self.health.read().ok();
+        let is_demoted = |url: &String| -> u8 {
+            u8::from(
+                health_guard
+                    .as_ref()
+                    .and_then(|map| map.get(url))
+                    .and_then(|h| h.demoted_until)
+                    .is_some_and(|until| until > now),
+            )
+        };
+
+        let mut window: Vec<(u8, usize, String)> = deterministic[..window_end]
+            .iter()
+            .enumerate()
+            .map(|(rank, (_, url))| (is_demoted(url), rank, (*url).clone()))
+            .collect();
+        window.sort_by_key(|(demoted, rank, _)| (*demoted, *rank));
+
+        let mut out: Vec<String> = window.into_iter().map(|(_, _, url)| url).collect();
+        out.extend(
+            deterministic[window_end..]
+                .iter()
+                .map(|(_, u)| (*u).clone()),
+        );
+        out
     }
 
     /// Deterministically picks up to `fanout_per_shard` primary relays via BLAKE3 rendezvous hashing.
@@ -425,7 +450,7 @@ async fn connect_ws(
     url: &str,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, SubstrateError> {
     let ws_cfg = bounded_ws_config();
-    let ep = parse_endpoint_url(url, true)?;
+    let ep = parse_endpoint_url(url, AllowedSchemes::WsOnly)?;
     let tcp = connect_tcp_through_env_proxy(&ep.host, ep.port).await?;
     let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_cfg), None)
         .await

@@ -242,6 +242,7 @@ async fn app_http_security_guards_block_dns_rebinding_csrf_and_serve_strict_csp(
 
     // 4. Cross-site POST (CSRF) is rejected with 403.
     let resp_csrf = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -254,4 +255,33 @@ async fn app_http_security_guards_block_dns_rebinding_csrf_and_serve_strict_csp(
         .await
         .unwrap();
     assert_eq!(resp_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 5. Missing Host header (HTTP/1.0 bypass attempt) is rejected with 403.
+    let resp_no_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_no_host.status(), StatusCode::FORBIDDEN);
+
+    // 6. Cross-port localhost Origin mismatch is rejected with 403.
+    let resp_cross_port = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/vault/lock")
+                .header("host", "127.0.0.1:8790")
+                .header("origin", "http://127.0.0.1:9999")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cross_port.status(), StatusCode::FORBIDDEN);
 }

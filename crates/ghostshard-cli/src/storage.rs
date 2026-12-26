@@ -5,6 +5,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ghostshard_core::{CompactPairingInvite, PairingInvite, SecretBytes32, Session};
+use zeroize::Zeroizing;
 
 const INVITE_V1_PREFIX: &str = "gs1:";
 const INVITE_V2_PREFIX: &str = "gs2:";
@@ -58,33 +59,42 @@ impl StateFileLock {
 
 /// Encodes a binary `PairingInvite` into a full `gs1:...` string (1,670 chars).
 pub fn encode_full_invite(invite: &PairingInvite) -> Result<String, String> {
-    let raw = invite
-        .to_bytes()
-        .map_err(|e| format!("failed to serialize pairing invite: {e}"))?;
-    Ok(format!("{INVITE_V1_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
+    let raw = Zeroizing::new(
+        invite
+            .to_bytes()
+            .map_err(|e| format!("failed to serialize pairing invite: {e}"))?,
+    );
+    Ok(format!(
+        "{INVITE_V1_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(&*raw)
+    ))
 }
 
 /// Encodes a 97-byte `CompactPairingInvite` into a 12x shorter `gs2:...` string (~134 chars).
 pub fn encode_compact_invite(invite: &CompactPairingInvite) -> String {
-    let raw = invite.to_bytes();
-    format!("{INVITE_V2_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw))
+    let raw = Zeroizing::new(invite.to_bytes());
+    format!("{INVITE_V2_PREFIX}{}", URL_SAFE_NO_PAD.encode(*raw))
 }
 
 /// Decodes either a compact `gs2:...` or full `gs1:...` out-of-band pairing invite string.
 pub fn decode_invite(encoded: &str) -> Result<DecodedInvite, String> {
     let trimmed = encoded.trim();
     if let Some(payload) = trimmed.strip_prefix(INVITE_V2_PREFIX) {
-        let raw = URL_SAFE_NO_PAD
-            .decode(payload.as_bytes())
-            .map_err(|e| format!("invalid base64url gs2 invite encoding: {e}"))?;
+        let raw = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(payload.as_bytes())
+                .map_err(|e| format!("invalid base64url gs2 invite encoding: {e}"))?,
+        );
         let compact = CompactPairingInvite::from_bytes(&raw)
             .map_err(|e| format!("invalid compact pairing invite: {e}"))?;
         return Ok(DecodedInvite::Compact(compact));
     }
     if let Some(payload) = trimmed.strip_prefix(INVITE_V1_PREFIX) {
-        let raw = URL_SAFE_NO_PAD
-            .decode(payload.as_bytes())
-            .map_err(|e| format!("invalid base64url gs1 invite encoding: {e}"))?;
+        let raw = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(payload.as_bytes())
+                .map_err(|e| format!("invalid base64url gs1 invite encoding: {e}"))?,
+        );
         let full =
             PairingInvite::from_bytes(&raw).map_err(|e| format!("invalid pairing invite: {e}"))?;
         return Ok(DecodedInvite::Full(full));

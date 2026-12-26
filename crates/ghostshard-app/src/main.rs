@@ -62,6 +62,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    if !args.bind.is_loopback() {
+        eprintln!(
+            "refusing to bind ghostshard-app to non-loopback address `{}` (local vault UI must listen on 127.0.0.1 or ::1 only)",
+            args.bind
+        );
+        return ExitCode::FAILURE;
+    }
     let addr = SocketAddr::new(args.bind, args.port);
 
     let mut default_transport = VaultTransportConfig {

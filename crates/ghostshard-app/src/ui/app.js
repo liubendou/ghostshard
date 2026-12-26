@@ -13,13 +13,17 @@ function initialLang() {
   return "zh-CN";
 }
 
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/webp", "image/jpeg"]);
+
 const state = {
   lang: initialLang(),
   status: null,
   activeContactId: null,
   activeMessages: [],
+  lastRenderedKey: "",
   pendingMedia: null,
   busy: false,
+  refreshInFlight: false,
   pollTimer: null,
 };
 
@@ -288,9 +292,48 @@ function renderActiveHeader() {
   });
 }
 
-function renderMessages() {
+function messagesSignature(contactId, lang, messages) {
+  if (!contactId) return "";
+  const parts = [contactId, lang, String(messages.length)];
+  for (const m of messages) {
+    parts.push(
+      m.id +
+        ":" +
+        m.delivery +
+        ":" +
+        m.shards_confirmed +
+        ":" +
+        m.epoch +
+        ":" +
+        (m.retry_note || "")
+    );
+  }
+  return parts.join("|");
+}
+
+function renderMessages(forceScroll) {
+  if (!state.activeContactId) {
+    clearChildren(el.messageStream);
+    state.lastRenderedKey = "";
+    return;
+  }
+  const sig = messagesSignature(
+    state.activeContactId,
+    state.lang,
+    state.activeMessages
+  );
+  if (!forceScroll && sig === state.lastRenderedKey) {
+    return;
+  }
+  const prevDistFromBottom =
+    el.messageStream.scrollHeight -
+    el.messageStream.scrollTop -
+    el.messageStream.clientHeight;
+  const shouldScroll =
+    forceScroll || state.lastRenderedKey === "" || prevDistFromBottom < 80;
+  state.lastRenderedKey = sig;
+
   clearChildren(el.messageStream);
-  if (!state.activeContactId) return;
   if (!state.activeMessages.length) {
     const p = document.createElement("p");
     p.className = "section-note";
@@ -305,7 +348,7 @@ function renderMessages() {
     if (m.delivery === "queued") cls.push("queued");
     bubble.className = cls.join(" ");
 
-    if (m.media_base64 && m.media_mime && m.media_mime.startsWith("image/")) {
+    if (m.media_base64 && m.media_mime && ALLOWED_IMAGE_MIMES.has(m.media_mime)) {
       const img = document.createElement("img");
       img.className = "msg-media";
       img.src = "data:" + m.media_mime + ";base64," + m.media_base64;
@@ -345,37 +388,69 @@ function renderMessages() {
     bubble.appendChild(meta);
     el.messageStream.appendChild(bubble);
   }
-  el.messageStream.scrollTop = el.messageStream.scrollHeight;
+  if (shouldScroll) {
+    el.messageStream.scrollTop = el.messageStream.scrollHeight;
+  }
 }
 
 async function selectContact(contactId) {
   state.activeContactId = contactId;
+  state.lastRenderedKey = "";
   try {
     showBanner("");
-    state.activeMessages = await apiJson(
+    const msgs = await apiJson(
       "/api/contacts/" + encodeURIComponent(contactId) + "/messages",
       { method: "GET" }
     );
-    state.status = await apiJson("/api/status", { method: "GET" });
+    if (state.activeContactId !== contactId) return;
+    state.activeMessages = msgs;
+    const contact =
+      state.status &&
+      state.status.contacts &&
+      state.status.contacts.find((c) => c.id === contactId);
+    if (contact && contact.unread_count > 0) {
+      state.status = await apiJson(
+        "/api/contacts/" + encodeURIComponent(contactId) + "/read",
+        { method: "POST", body: "{}" }
+      );
+    } else {
+      state.status = await apiJson("/api/status", { method: "GET" });
+    }
     renderStatus();
+    renderMessages(true);
   } catch (err) {
     showBanner(err.message);
   }
 }
 
 async function refreshActiveSilently() {
+  if (state.refreshInFlight) return;
+  state.refreshInFlight = true;
   try {
     const st = await apiJson("/api/status", { method: "GET" });
     state.status = st;
-    if (st.unlocked && state.activeContactId) {
-      state.activeMessages = await apiJson(
-        "/api/contacts/" + encodeURIComponent(state.activeContactId) + "/messages",
+    const cid = state.activeContactId;
+    if (st.unlocked && cid) {
+      const msgs = await apiJson(
+        "/api/contacts/" + encodeURIComponent(cid) + "/messages",
         { method: "GET" }
       );
+      if (state.activeContactId === cid) {
+        state.activeMessages = msgs;
+        const active = st.contacts.find((c) => c.id === cid);
+        if (active && active.unread_count > 0) {
+          state.status = await apiJson(
+            "/api/contacts/" + encodeURIComponent(cid) + "/read",
+            { method: "POST", body: "{}" }
+          );
+        }
+      }
     }
     renderStatus();
   } catch (_) {
     // Ignore transient background refresh glitches.
+  } finally {
+    state.refreshInFlight = false;
   }
 }
 

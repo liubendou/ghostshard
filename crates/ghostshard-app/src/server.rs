@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::runtime::{AppRuntime, SendAppMessageRequest};
 use crate::vault::VaultTransportConfig;
@@ -20,8 +21,8 @@ const APP_JS: &str = include_str!("ui/app.js");
 
 const CSP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// Builds the local-only Axum router for `ghostshard-app` with strict CSP, DNS-rebinding
-/// protection, cross-site CSRF guards, and a 512 KiB request ceiling (supporting <=256 KiB media).
+/// Builds the local-only Axum router for `ghostshard-app` with strict CSP, mandatory `Host`
+/// DNS-rebinding rejection, strict `Origin == Host` CSRF guards, read-only `GET`, and 512 KiB cap.
 pub fn build_app_router(runtime: AppRuntime) -> Router {
     Router::new()
         .route("/", get(serve_index))
@@ -34,6 +35,7 @@ pub fn build_app_router(runtime: AppRuntime) -> Router {
         .route("/api/contacts/create", post(post_create_contact))
         .route("/api/contacts/join", post(post_join_contact))
         .route("/api/contacts/{id}/messages", get(get_contact_messages))
+        .route("/api/contacts/{id}/read", post(post_mark_read))
         .route("/api/contacts/{id}/send", post(post_send_message))
         .route("/api/sync", post(post_sync))
         .route("/api/settings/transport", post(post_transport))
@@ -42,7 +44,7 @@ pub fn build_app_router(runtime: AppRuntime) -> Router {
         .with_state(runtime)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct UnlockRequest {
     passphrase: String,
     #[serde(default)]
@@ -78,7 +80,7 @@ fn is_loopback_host(host: &str) -> bool {
     bare == "127.0.0.1" || bare.eq_ignore_ascii_case("localhost")
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
+fn origin_matches_host(origin: &str, expected_host: &str) -> bool {
     let Some(rest) = origin
         .trim()
         .strip_prefix("http://")
@@ -86,24 +88,29 @@ fn is_loopback_origin(origin: &str) -> bool {
     else {
         return false;
     };
-    !rest.contains('/') && is_loopback_host(rest)
+    !rest.contains('/') && rest.eq_ignore_ascii_case(expected_host.trim())
 }
 
 async fn security_guard_middleware(req: Request, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
 
-    if let Some(host_val) = req.headers().get(HOST)
-        && !host_val.to_str().is_ok_and(is_loopback_host)
-    {
+    // Require an explicit loopback Host header (blocks HTTP/1.0 Host omission AND DNS rebinding).
+    let Some(host_str) = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| is_loopback_host(h))
+        .map(str::to_string)
+    else {
         return apply_headers(
             (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden host header" })),
+                Json(json!({ "error": "missing or forbidden host header" })),
             )
                 .into_response(),
             true,
         );
-    }
+    };
 
     if req.method() == Method::POST {
         if let Some(sfs) = req.headers().get("sec-fetch-site")
@@ -120,8 +127,11 @@ async fn security_guard_middleware(req: Request, next: Next) -> Response {
                 true,
             );
         }
+        // Enforce strict exact Origin host:port == Host (blocks cross-port localhost CSRF too!).
         if let Some(origin) = req.headers().get(ORIGIN)
-            && !origin.to_str().is_ok_and(is_loopback_origin)
+            && !origin
+                .to_str()
+                .is_ok_and(|o| origin_matches_host(o, &host_str))
         {
             return apply_headers(
                 (
@@ -225,7 +235,10 @@ async fn get_status(State(rt): State<AppRuntime>) -> impl IntoResponse {
 }
 
 async fn post_unlock(State(rt): State<AppRuntime>, Json(req): Json<UnlockRequest>) -> Response {
-    match rt.unlock_or_create(req.passphrase, req.display_name).await {
+    match rt
+        .unlock_or_create(req.passphrase.clone(), req.display_name.clone())
+        .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(msg) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response(),
     }
@@ -269,6 +282,13 @@ async fn get_contact_messages(
 ) -> Response {
     match rt.contact_messages(&contact_id).await {
         Ok(msgs) => (StatusCode::OK, Json(msgs)).into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn post_mark_read(State(rt): State<AppRuntime>, Path(contact_id): Path<String>) -> Response {
+    match rt.mark_contact_read(&contact_id).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(msg) => (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response(),
     }
 }
