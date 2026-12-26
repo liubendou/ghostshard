@@ -342,7 +342,7 @@ impl WorkbenchState {
         let _ = self
             .send_message(SendMessageRequest {
                 sender: SenderPeer::Bob,
-                text: "GhostShard zero-server channel ready. Cut Carrier A offline or inject poisoning to test 3-of-9 recovery.".into(),
+                text: "GhostShard 零服务器后量子通道已就绪。试着在左侧切断「载体 A」或调高恶意投毒率，观察 3-of-9 碎纸重组效果。".into(),
             })
             .await?;
         Ok(())

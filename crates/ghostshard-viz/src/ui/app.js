@@ -1,13 +1,41 @@
 "use strict";
 
+const LANG_STORAGE_KEY = "ghostshard_workbench_lang";
+const DICT = window.GHOSTSHARD_I18N || {};
+
+function detectInitialLang() {
+  try {
+    const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+    if (saved && DICT[saved]) return saved;
+  } catch (_) {
+    // Ignore storage access errors in restricted browsers.
+  }
+  return "zh-CN";
+}
+
 const state = {
+  lang: detectInitialLang(),
   snapshot: null,
+  lastProof: null,
+  proofResetFlag: false,
   selectedShardIndex: 0,
   proofSelected: new Set([0, 4]),
   busy: false,
 };
 
+function t(key, vars) {
+  const table = DICT[state.lang] || DICT["zh-CN"] || {};
+  let str = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) {
+      str = str.split("{" + k + "}").join(String(v));
+    }
+  }
+  return str;
+}
+
 const el = {
+  langSelect: document.getElementById("lang-select"),
   statusBanner: document.getElementById("status-banner"),
   modeSandbox: document.getElementById("mode-sandbox"),
   modeLive: document.getElementById("mode-live"),
@@ -65,6 +93,25 @@ function setBusy(flag) {
   el.btnProve.disabled = flag;
 }
 
+function applyStaticTranslations() {
+  document.documentElement.lang = t("htmlLang");
+  document.title = t("pageTitle");
+  el.langSelect.value = state.lang;
+
+  for (const node of document.querySelectorAll("[data-i18n]")) {
+    const key = node.getAttribute("data-i18n");
+    if (key) {
+      node.textContent = t(key);
+    }
+  }
+  for (const node of document.querySelectorAll("[data-i18n-placeholder]")) {
+    const key = node.getAttribute("data-i18n-placeholder");
+    if (key) {
+      node.setAttribute("placeholder", t(key));
+    }
+  }
+}
+
 async function apiJson(path, options) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -105,6 +152,13 @@ function formatHexGrid(hexStr) {
   return lines.join("\n");
 }
 
+function localizeFailureReason(reason) {
+  if (!reason) return "";
+  if (reason.includes("Dispatch quorum not met")) return t("failQuorumNotMet");
+  if (reason.includes("Stored quorum shards were dropped")) return t("failReadback");
+  return reason;
+}
+
 function renderAll(snapshot) {
   state.snapshot = snapshot;
   el.modeSandbox.checked = snapshot.mode === "sandbox";
@@ -116,6 +170,7 @@ function renderAll(snapshot) {
   renderRatchetLedger(snapshot);
   renderPipelineAndShards(snapshot);
   renderProofSelector(snapshot);
+  renderProofOutput();
   renderInspector(snapshot);
   renderAuditFeed(snapshot);
 }
@@ -125,7 +180,7 @@ function renderChat(snapshot) {
   if (!snapshot.messages.length) {
     const empty = document.createElement("p");
     empty.className = "section-note";
-    empty.textContent = "No messages dispatched yet. Enter text below to encrypt and scatter 9 uniform shards.";
+    empty.textContent = t("chatEmpty");
     el.chatLog.appendChild(empty);
     return;
   }
@@ -142,19 +197,18 @@ function renderChat(snapshot) {
 
     const senderEl = document.createElement("span");
     senderEl.className = "chat-sender";
-    senderEl.textContent =
-      (msg.sender === "alice" ? "Alice to Bob" : "Bob to Alice") +
-      (msg.mode === "live" ? " (Live public net)" : " (Sandbox)");
+    const dirLabel =
+      msg.sender === "alice" ? t("senderAliceToBob") : t("senderBobToAlice");
+    const modeLabel =
+      msg.mode === "live" ? t("chatModeLive") : t("chatModeSandbox");
+    senderEl.textContent = dirLabel + " (" + modeLabel + ")";
 
     const rttEl = document.createElement("span");
-    rttEl.textContent =
-      "epoch=" +
-      msg.epoch +
-      " seq=" +
-      msg.seq +
-      " | " +
-      msg.total_rtt_ms +
-      " ms";
+    rttEl.textContent = t("chatEpochSeq", {
+      epoch: msg.epoch,
+      seq: msg.seq,
+      rtt: msg.total_rtt_ms,
+    });
 
     head.appendChild(senderEl);
     head.appendChild(rttEl);
@@ -165,25 +219,16 @@ function renderChat(snapshot) {
 
     const meta = document.createElement("div");
     meta.className = "chat-meta-line";
-    const statusWord = msg.delivered ? "Delivered" : "Undelivered";
-    const usedText = msg.used_shard_indices.length
-      ? "used=[" + msg.used_shard_indices.join(",") + "]"
-      : "used=[]";
-    const pqText = msg.pq_ratchet ? " | ML-KEM-768 turn" : "";
-    const poisonText =
-      msg.rejected_poison_blobs > 0
-        ? " | poison_rejected=" + msg.rejected_poison_blobs
-        : "";
-    meta.textContent =
-      statusWord +
-      " | stored=" +
-      msg.stored_count +
-      "/" +
-      msg.total_n +
-      " | " +
-      usedText +
-      pqText +
-      poisonText;
+    const parts = [
+      msg.delivered ? t("chatDelivered") : t("chatUndelivered"),
+      t("chatStored") + "=" + msg.stored_count + "/" + msg.total_n,
+      t("chatUsed") + "=[" + msg.used_shard_indices.join(",") + "]",
+    ];
+    if (msg.pq_ratchet) parts.push(t("chatPqTurn"));
+    if (msg.rejected_poison_blobs > 0) {
+      parts.push(t("chatPoisonRejected") + "=" + msg.rejected_poison_blobs);
+    }
+    meta.textContent = parts.join(" | ");
 
     entry.appendChild(head);
     entry.appendChild(body);
@@ -192,7 +237,7 @@ function renderChat(snapshot) {
     if (msg.failure_reason) {
       const err = document.createElement("div");
       err.className = "chat-error";
-      err.textContent = msg.failure_reason;
+      err.textContent = localizeFailureReason(msg.failure_reason);
       entry.appendChild(err);
     }
 
@@ -205,8 +250,8 @@ function renderCarriers(snapshot) {
   const isLive = snapshot.mode === "live";
   el.faultPreset.disabled = isLive;
   el.carrierModeNote.textContent = isLive
-    ? "Live public net mode routes shards #0 to #3 to global BitTorrent Mainline DHT (BEP-44) and shards #4 to #8 to 4 independent NIP-01/78 blind relays. Simulated fault sliders are paused in Live mode."
-    : "Sandbox carriers simulate heterogeneous public networks deterministically. Cutting an entire carrier still preserves 4 or 5 honest shards above the k=3 threshold.";
+    ? t("carrierNoteLive")
+    : t("carrierNoteSandbox");
 
   clearChildren(el.carrierControls);
 
@@ -222,12 +267,11 @@ function renderCarriers(snapshot) {
 
     const name = document.createElement("span");
     name.className = "carrier-name " + (carrier.slot === "a" ? "slot-a" : "slot-b");
-    name.textContent =
-      (carrier.slot === "a" ? "Carrier A: " : "Carrier B: ") + carrier.label;
+    name.textContent = carrier.slot === "a" ? t("carrierALabel") : t("carrierBLabel");
 
     const sub = document.createElement("span");
     sub.className = "carrier-sub";
-    sub.textContent = "Shards " + carrier.shard_range;
+    sub.textContent = carrier.slot === "a" ? t("carrierARange") : t("carrierBRange");
 
     titleGroup.appendChild(name);
     titleGroup.appendChild(sub);
@@ -241,7 +285,7 @@ function renderCarriers(snapshot) {
     offlineCb.dataset.carrier = carrier.slot;
     offlineCb.dataset.field = "offline";
     const switchText = document.createElement("span");
-    switchText.textContent = carrier.fault_profile.offline ? "Carrier offline" : "Cut offline";
+    switchText.textContent = carrier.fault_profile.offline ? t("isOffline") : t("cutOffline");
     switchLabel.appendChild(offlineCb);
     switchLabel.appendChild(switchText);
 
@@ -255,25 +299,18 @@ function renderCarriers(snapshot) {
     const dropPct = Math.round(carrier.fault_profile.drop_rate * 100);
     const poisonPct = Math.round(carrier.fault_profile.poison_rate * 100);
 
-    sliders.appendChild(
-      buildSlider(carrier.slot, "drop_rate", "Drop rate", dropPct, isLive)
-    );
-    sliders.appendChild(
-      buildSlider(carrier.slot, "poison_rate", "Active poison rate", poisonPct, isLive)
-    );
+    sliders.appendChild(buildSlider(carrier.slot, "drop_rate", t("dropRate"), dropPct, isLive));
+    sliders.appendChild(buildSlider(carrier.slot, "poison_rate", t("poisonRate"), poisonPct, isLive));
     row.appendChild(sliders);
 
     const stats = document.createElement("div");
     stats.className = "carrier-stats";
-    stats.textContent =
-      "puts_ok=" +
-      carrier.stats.puts_ok +
-      "  puts_failed=" +
-      carrier.stats.puts_failed +
-      "  gets_honest=" +
-      carrier.stats.gets_honest +
-      "  poison_injected=" +
-      carrier.stats.gets_poisoned;
+    stats.textContent = t("carrierStats", {
+      putsOk: carrier.stats.puts_ok,
+      putsFailed: carrier.stats.puts_failed,
+      getsHonest: carrier.stats.gets_honest,
+      poisoned: carrier.stats.gets_poisoned,
+    });
     row.appendChild(stats);
 
     const commitCarrierFaults = async () => {
@@ -359,7 +396,7 @@ function renderLiveHealth(snapshot) {
     const cells = [
       { text: h.carrier, cls: "mono" },
       { text: h.endpoint, cls: "mono" },
-      { text: h.healthy ? "Healthy" : "Blocked", cls: h.healthy ? "status-ok" : "status-bad" },
+      { text: h.healthy ? t("healthOk") : t("healthBad"), cls: h.healthy ? "status-ok" : "status-bad" },
       { text: h.latency_ms + " ms", cls: "mono" },
       { text: h.detail, cls: "" },
     ];
@@ -382,12 +419,14 @@ function renderRatchetLedger(snapshot) {
   for (const item of rows) {
     const tr = document.createElement("tr");
     const s = item.summary;
+    const roleLabel =
+      s.role === "Initiator" ? t("roleInitiator") : t("roleResponder");
     const cols = [
       { text: item.name, cls: "" },
-      { text: s.role, cls: "" },
-      { text: "epoch " + s.tx_epoch + " / seq " + s.tx_next_seq, cls: "mono" },
-      { text: "epoch " + s.rx_epoch + " / seq " + s.rx_next_expected_seq, cls: "mono" },
-      { text: String(s.active_probe_slots) + " slots", cls: "mono" },
+      { text: roleLabel, cls: "" },
+      { text: t("epochSeqFmt", { epoch: s.tx_epoch, seq: s.tx_next_seq }), cls: "mono" },
+      { text: t("epochSeqFmt", { epoch: s.rx_epoch, seq: s.rx_next_expected_seq }), cls: "mono" },
+      { text: t("probeSlotsFmt", { count: s.active_probe_slots }), cls: "mono" },
     ];
     for (const col of cols) {
       const td = document.createElement("td");
@@ -407,27 +446,33 @@ function svgEl(tag, attrs) {
   return node;
 }
 
+function localizeShardKind(kind) {
+  return kind === "Data" ? t("shardData") : t("shardParity");
+}
+
+function localizeDispatchState(ds) {
+  if (ds === "stored") return t("tileStored");
+  if (ds === "timeout") return t("tileTimeout");
+  return t("tileFailed");
+}
+
 function renderPipelineAndShards(snapshot) {
   clearChildren(el.pipelineSvgWrap);
   clearChildren(el.shardMatrix);
 
   const trace = snapshot.latest_trace;
   if (!trace) {
-    el.traceMeta.textContent = "Awaiting first dispatch";
+    el.traceMeta.textContent = t("traceAwaiting");
     return;
   }
 
-  el.traceMeta.textContent =
-    "Trace #" +
-    trace.trace_id +
-    " | stored " +
-    trace.stored_count +
-    "/" +
-    trace.total_n +
-    " | mean entropy " +
-    trace.mean_entropy.toFixed(3) +
-    " bits/B | " +
-    (trace.delivered ? "quorum reconstructed" : "delivery failed");
+  el.traceMeta.textContent = t("traceMetaFmt", {
+    id: trace.trace_id,
+    stored: trace.stored_count,
+    total: trace.total_n,
+    entropy: trace.mean_entropy.toFixed(3),
+    status: trace.delivered ? t("traceReconstructed") : t("traceFailed"),
+  });
 
   renderPipelineSvg(trace);
 
@@ -450,31 +495,31 @@ function renderPipelineAndShards(snapshot) {
     const top = document.createElement("div");
     top.className = "shard-tile-top";
     const idLabel = document.createElement("span");
-    idLabel.textContent = "#" + shard.shard_index + " " + shard.kind;
+    idLabel.textContent = "#" + shard.shard_index + " " + localizeShardKind(shard.kind);
     const stateLabel = document.createElement("span");
     if (shard.used_in_quorum) {
       stateLabel.className = "status-ok";
-      stateLabel.textContent = "Quorum";
+      stateLabel.textContent = t("tileQuorum");
     } else if (shard.dispatch_state === "stored") {
-      stateLabel.textContent = "Stored";
+      stateLabel.textContent = t("tileStored");
     } else if (shard.dispatch_state === "timeout") {
       stateLabel.className = "status-warn";
-      stateLabel.textContent = "Timeout";
+      stateLabel.textContent = t("tileTimeout");
     } else {
       stateLabel.className = "status-bad";
-      stateLabel.textContent = "Failed";
+      stateLabel.textContent = t("tileFailed");
     }
     top.appendChild(idLabel);
     top.appendChild(stateLabel);
 
     const coord = document.createElement("div");
     coord.className = "shard-tile-coord";
-    coord.textContent = "coord " + shard.coordinate_label;
+    coord.textContent = t("tileCoord") + " " + shard.coordinate_label;
 
     const foot = document.createElement("div");
     foot.className = "shard-tile-foot";
     const carrierTag = document.createElement("span");
-    carrierTag.textContent = shard.carrier_slot === "a" ? "BT DHT" : "Blind relay";
+    carrierTag.textContent = shard.carrier_slot === "a" ? t("tileCarrierA") : t("tileCarrierB");
     const ent = document.createElement("span");
     ent.textContent = shard.shannon_entropy.toFixed(2) + " b/B";
     foot.appendChild(carrierTag);
@@ -498,7 +543,7 @@ function renderPipelineSvg(trace) {
   const svg = svgEl("svg", {
     viewBox: "0 0 760 226",
     role: "img",
-    "aria-label": "9-shard heterogeneous carrier routing graph",
+    "aria-label": t("pipelineTitle"),
   });
 
   // Left node: Sender
@@ -506,7 +551,7 @@ function renderPipelineSvg(trace) {
     svgEl("rect", {
       x: 16,
       y: 74,
-      width: 122,
+      width: 128,
       height: 78,
       rx: 6,
       fill: "#ffffff",
@@ -514,41 +559,44 @@ function renderPipelineSvg(trace) {
       "stroke-width": 1.4,
     })
   );
+  const senderName = trace.sender === "alice" ? "Alice" : "Bob";
   const sTitle = svgEl("text", {
-    x: 77,
+    x: 80,
     y: 102,
     "text-anchor": "middle",
     fill: "#14191f",
-    "font-size": 13,
+    "font-size": 12.5,
     "font-weight": 600,
   });
-  sTitle.textContent = trace.sender === "alice" ? "Alice (TX)" : "Bob (TX)";
+  sTitle.textContent = t("svgTx", { peer: senderName });
   svg.appendChild(sTitle);
+
   const sSub = svgEl("text", {
-    x: 77,
-    y: 122,
+    x: 80,
+    y: 121,
     "text-anchor": "middle",
     fill: "#4a5562",
-    "font-size": 12,
+    "font-size": 11.5,
   });
-  sSub.textContent = "epoch " + trace.epoch + ", seq " + trace.seq;
+  sSub.textContent = t("svgEpochSeq", { epoch: trace.epoch, seq: trace.seq });
   svg.appendChild(sSub);
+
   const sSub2 = svgEl("text", {
-    x: 77,
+    x: 80,
     y: 139,
     "text-anchor": "middle",
     fill: "#0c6b53",
     "font-size": 11,
   });
-  sSub2.textContent = "9 x 846 B shards";
+  sSub2.textContent = t("svgShardsCount");
   svg.appendChild(sSub2);
 
   // Carrier grouping bands
   svg.appendChild(
     svgEl("rect", {
-      x: 248,
+      x: 244,
       y: 10,
-      width: 266,
+      width: 274,
       height: 94,
       rx: 6,
       fill: "#e6f3ef",
@@ -558,20 +606,20 @@ function renderPipelineSvg(trace) {
     })
   );
   const lblA = svgEl("text", {
-    x: 258,
+    x: 254,
     y: 26,
     fill: "#0c6b53",
     "font-size": 11,
     "font-weight": 600,
   });
-  lblA.textContent = "Carrier A: BitTorrent Mainline DHT (#0 to #3)";
+  lblA.textContent = t("svgBandA");
   svg.appendChild(lblA);
 
   svg.appendChild(
     svgEl("rect", {
-      x: 248,
+      x: 244,
       y: 112,
-      width: 266,
+      width: 274,
       height: 106,
       rx: 6,
       fill: "#e8effa",
@@ -581,21 +629,21 @@ function renderPipelineSvg(trace) {
     })
   );
   const lblB = svgEl("text", {
-    x: 258,
+    x: 254,
     y: 128,
     fill: "#224c9b",
     "font-size": 11,
     "font-weight": 600,
   });
-  lblB.textContent = "Carrier B: Rotating Blind Relays (#4 to #8)";
+  lblB.textContent = t("svgBandB");
   svg.appendChild(lblB);
 
   // Right node: Receiver
   svg.appendChild(
     svgEl("rect", {
-      x: 622,
+      x: 616,
       y: 74,
-      width: 122,
+      width: 128,
       height: 78,
       rx: 6,
       fill: trace.delivered ? "#e6f3ef" : "#fcecea",
@@ -603,30 +651,33 @@ function renderPipelineSvg(trace) {
       "stroke-width": 1.6,
     })
   );
+  const recvName = trace.receiver === "alice" ? "Alice" : "Bob";
   const rTitle = svgEl("text", {
-    x: 683,
+    x: 680,
     y: 102,
     "text-anchor": "middle",
     fill: "#14191f",
-    "font-size": 13,
+    "font-size": 12.5,
     "font-weight": 600,
   });
-  rTitle.textContent = trace.receiver === "alice" ? "Alice (RX)" : "Bob (RX)";
+  rTitle.textContent = t("svgRx", { peer: recvName });
   svg.appendChild(rTitle);
+
   const rSub = svgEl("text", {
-    x: 683,
-    y: 122,
+    x: 680,
+    y: 121,
     "text-anchor": "middle",
     fill: trace.delivered ? "#0c6b53" : "#b93126",
-    "font-size": 12,
+    "font-size": 11.5,
     "font-weight": 600,
   });
   rSub.textContent = trace.delivered
-    ? "Quorum " + trace.used_shard_indices.length + "/" + trace.threshold_k + " verified"
-    : "Quorum not met";
+    ? t("svgQuorumOk", { used: trace.used_shard_indices.length, k: trace.threshold_k })
+    : t("svgQuorumFail", { k: trace.threshold_k });
   svg.appendChild(rSub);
+
   const rSub2 = svgEl("text", {
-    x: 683,
+    x: 680,
     y: 139,
     "text-anchor": "middle",
     fill: "#4a5562",
@@ -634,8 +685,8 @@ function renderPipelineSvg(trace) {
   });
   rSub2.textContent =
     trace.rejected_poison_blobs > 0
-      ? trace.rejected_poison_blobs + " poison rejected"
-      : "AEAD + Shamir OK";
+      ? t("svgPoisonRejected", { count: trace.rejected_poison_blobs })
+      : t("svgCryptoOk");
   svg.appendChild(rSub2);
 
   // Draw 9 shard nodes & connecting curves
@@ -649,10 +700,9 @@ function renderPipelineSvg(trace) {
     const used = shard.used_in_quorum;
     const leftStroke = stored ? (isA ? "#0c6b53" : "#224c9b") : "#b93126";
 
-    // Sender -> Shard curve
     svg.appendChild(
       svgEl("path", {
-        d: "M 138 113 C 195 113, 195 " + rowY + ", 262 " + rowY,
+        d: "M 144 113 C 196 113, 196 " + rowY + ", 258 " + rowY,
         fill: "none",
         stroke: leftStroke,
         "stroke-width": used ? 1.8 : 1,
@@ -661,11 +711,10 @@ function renderPipelineSvg(trace) {
       })
     );
 
-    // Shard -> Receiver curve (highlighted when part of k=3 quorum!)
     if (used) {
       svg.appendChild(
         svgEl("path", {
-          d: "M 500 " + rowY + " C 560 " + rowY + ", 560 113, 622 113",
+          d: "M 504 " + rowY + " C 560 " + rowY + ", 560 113, 616 113",
           fill: "none",
           stroke: "#0c6b53",
           "stroke-width": 2.2,
@@ -674,7 +723,7 @@ function renderPipelineSvg(trace) {
     } else if (stored) {
       svg.appendChild(
         svgEl("path", {
-          d: "M 500 " + rowY + " C 560 " + rowY + ", 560 113, 622 113",
+          d: "M 504 " + rowY + " C 560 " + rowY + ", 560 113, 616 113",
           fill: "none",
           stroke: "#aeb7aa",
           "stroke-width": 0.9,
@@ -684,12 +733,11 @@ function renderPipelineSvg(trace) {
       );
     }
 
-    // Shard node pill
     svg.appendChild(
       svgEl("rect", {
-        x: 262,
+        x: 258,
         y: rowY - 7,
-        width: 238,
+        width: 246,
         height: 14,
         rx: 3,
         fill: used ? "#0c6b53" : stored ? "#ffffff" : "#fcecea",
@@ -699,19 +747,18 @@ function renderPipelineSvg(trace) {
     );
 
     const shardTxt = svgEl("text", {
-      x: 268,
+      x: 264,
       y: rowY + 3.5,
       fill: used ? "#ffffff" : stored ? "#14191f" : "#b93126",
       "font-size": 10.5,
       "font-family": "monospace",
     });
-    shardTxt.textContent =
-      "#" +
-      shard.shard_index +
-      " " +
-      shard.coordinate_label +
-      "  " +
-      (used ? "QUORUM USED" : stored ? "STORED" : "OFFLINE/DROP");
+    const tag = used
+      ? t("svgTagQuorum")
+      : stored
+        ? t("svgTagStored")
+        : t("svgTagFailed");
+    shardTxt.textContent = "#" + shard.shard_index + " " + shard.coordinate_label + "  " + tag;
     svg.appendChild(shardTxt);
   }
 
@@ -725,7 +772,7 @@ function renderProofSelector(snapshot) {
 
   const noneOpt = document.createElement("option");
   noneOpt.value = "";
-  noneOpt.textContent = "None (intact wire blobs)";
+  noneOpt.textContent = t("tamperNone");
   el.tamperSelect.appendChild(noneOpt);
 
   const trace = snapshot.latest_trace;
@@ -758,7 +805,7 @@ function renderProofSelector(snapshot) {
 
     const opt = document.createElement("option");
     opt.value = String(i);
-    opt.textContent = "Tamper shard #" + i + " (flip 1 bit)";
+    opt.textContent = t("tamperShardFmt", { idx: i });
     el.tamperSelect.appendChild(opt);
   }
   if (prevTamper !== "" && Number(prevTamper) < total) {
@@ -766,34 +813,99 @@ function renderProofSelector(snapshot) {
   }
 }
 
+function renderProofOutput() {
+  const proof = state.lastProof;
+  clearChildren(el.proofOutput);
+  if (!proof) {
+    el.proofOutput.className = "proof-output";
+    el.proofOutput.textContent = state.proofResetFlag
+      ? t("proofResetHint")
+      : t("proofPlaceholder");
+    return;
+  }
+
+  el.proofOutput.className = "proof-output " + (proof.reconstructed ? "pass" : "fail");
+
+  const rejectedStr = "[" + proof.rejected_indices.join(",") + "]";
+  const verifiedStr = "[" + proof.verified_indices.join(",") + "]";
+  let verdictText;
+  if (proof.reconstructed) {
+    verdictText = proof.rejected_indices.length
+      ? t("proofVerdictOkWithTamper", {
+          rejected: rejectedStr,
+          verified: proof.verified_count,
+          k: proof.threshold_k,
+        })
+      : t("proofVerdictOkClean", {
+          verified: proof.verified_count,
+          k: proof.threshold_k,
+        });
+  } else if (proof.rejected_indices.length) {
+    verdictText = t("proofVerdictFailTamper", {
+      rejected: rejectedStr,
+      verified: proof.verified_count,
+      k: proof.threshold_k,
+    });
+  } else {
+    verdictText = t("proofVerdictFailShort", {
+      verified: proof.verified_count,
+      k: proof.threshold_k,
+    });
+  }
+
+  const verdictEl = document.createElement("div");
+  verdictEl.textContent = verdictText;
+  el.proofOutput.appendChild(verdictEl);
+
+  const summaryEl = document.createElement("div");
+  summaryEl.className = "proof-recovered";
+  if (proof.reconstructed) {
+    summaryEl.textContent = t("proofRecoveredFmt", {
+      verified: verifiedStr,
+      digest: proof.recovered_digest_prefix,
+      text: proof.recovered_text,
+    });
+  } else {
+    summaryEl.textContent = t("proofBlockedFmt", {
+      verified: proof.verified_count,
+      k: proof.threshold_k,
+      rejected: rejectedStr,
+    });
+  }
+  el.proofOutput.appendChild(summaryEl);
+}
+
 function renderInspector(snapshot) {
   clearChildren(el.inspectorFacts);
   const trace = snapshot.latest_trace;
   if (!trace || !trace.shards.length) {
-    el.inspectorMeta.textContent = "No shard available yet";
+    el.inspectorMeta.textContent = t("inspectorEmptyMeta");
     el.entropyFill.style.width = "0%";
     el.entropyValue.textContent = "0.000 / 8.000 bits/B";
-    el.hexDump.textContent = "No shard selected.";
+    el.hexDump.textContent = t("inspectorNoShard");
     return;
   }
 
   const shard = trace.shards[state.selectedShardIndex] || trace.shards[0];
-  el.inspectorMeta.textContent =
-    "Shard #" +
-    shard.shard_index +
-    " (" +
-    shard.kind +
-    ") on " +
-    shard.substrate_id +
-    " | " +
-    shard.wire_bytes +
-    " bytes";
+  el.inspectorMeta.textContent = t("inspectorMetaFmt", {
+    idx: shard.shard_index,
+    kind: localizeShardKind(shard.kind),
+    carrier: shard.substrate_id,
+    bytes: shard.wire_bytes,
+  });
 
   const facts = [
-    ["One-time coordinate (BLAKE3)", shard.coordinate_hex],
-    ["Ephemeral Ed25519 key prefix", shard.ephemeral_vk_prefix],
-    ["Dispatch state", shard.dispatch_state + " (" + shard.latency_ms + " ms, replicas=" + shard.replicas_confirmed + ")"],
-    ["Wire length invariance", shard.wire_bytes + " bytes (IND$-CPA uniform, zero magic prefix)"],
+    [t("factCoord"), shard.coordinate_hex],
+    [t("factEd25519"), shard.ephemeral_vk_prefix],
+    [
+      t("factState"),
+      t("factStateFmt", {
+        state: localizeDispatchState(shard.dispatch_state),
+        ms: shard.latency_ms,
+        replicas: shard.replicas_confirmed,
+      }),
+    ],
+    [t("factLength"), t("factLengthFmt", { bytes: shard.wire_bytes })],
   ];
 
   for (const [k, v] of facts) {
@@ -817,12 +929,23 @@ function renderInspector(snapshot) {
   el.hexDump.textContent = formatHexGrid(shard.blob_hex);
 }
 
+function localizeEventKind(kind) {
+  const map = {
+    ShardsSealed: "evShardsSealed",
+    ShardVerified: "evShardVerified",
+    ShardRejected: "evShardRejected",
+    Reconstructed: "evReconstructed",
+    RatchetAdvanced: "evRatchetAdvanced",
+  };
+  return map[kind] ? t(map[kind]) : kind;
+}
+
 function renderAuditFeed(snapshot) {
   clearChildren(el.auditFeed);
   if (!snapshot.audit_events.length) {
     const empty = document.createElement("div");
     empty.className = "audit-row";
-    empty.textContent = "No protocol events yet.";
+    empty.textContent = t("auditEmpty");
     el.auditFeed.appendChild(empty);
     return;
   }
@@ -842,7 +965,7 @@ function renderAuditFeed(snapshot) {
     } else {
       kind.className = "audit-kind-ok";
     }
-    kind.textContent = ev.kind;
+    kind.textContent = localizeEventKind(ev.kind);
 
     const detail = document.createElement("span");
     detail.className = "audit-detail";
@@ -900,9 +1023,27 @@ async function applyFaultPreset(presetKey) {
 }
 
 function wireEvents() {
+  el.langSelect.addEventListener("change", () => {
+    const nextLang = el.langSelect.value;
+    if (!DICT[nextLang]) return;
+    state.lang = nextLang;
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, nextLang);
+    } catch (_) {
+      // Ignore storage write errors.
+    }
+    applyStaticTranslations();
+    if (state.snapshot) {
+      renderAll(state.snapshot);
+    } else {
+      renderProofOutput();
+    }
+  });
+
   el.quickSample.addEventListener("change", () => {
-    if (el.quickSample.value) {
-      el.msgInput.value = el.quickSample.value;
+    const key = el.quickSample.value;
+    if (key) {
+      el.msgInput.value = t(key + "Value");
       el.quickSample.value = "";
       el.msgInput.focus();
     }
@@ -921,7 +1062,8 @@ function wireEvents() {
         body: JSON.stringify({ sender, text }),
       });
       el.msgInput.value = "";
-      // Alternate sender automatically for smooth natural back-and-forth PQ ratchet testing.
+      state.lastProof = null;
+      state.proofResetFlag = false;
       if (sender === "bob") {
         el.senderAlice.checked = true;
       } else {
@@ -962,14 +1104,14 @@ function wireEvents() {
     if (state.busy) return;
     setBusy(true);
     showBanner("");
-    el.btnHealth.textContent = "Probing live carriers...";
+    el.btnHealth.textContent = t("btnHealthBusy");
     try {
       const snap = await apiJson("/api/health", { method: "POST" });
       renderAll(snap);
     } catch (err) {
       showBanner(err.message);
     } finally {
-      el.btnHealth.textContent = "Probe live carriers";
+      el.btnHealth.textContent = t("btnHealth");
       setBusy(false);
     }
   });
@@ -981,10 +1123,9 @@ function wireEvents() {
     try {
       const snap = await apiJson("/api/reset", { method: "POST" });
       state.selectedShardIndex = 0;
+      state.lastProof = null;
+      state.proofResetFlag = true;
       el.faultPreset.value = "healthy";
-      el.proofOutput.className = "proof-output";
-      el.proofOutput.textContent =
-        "Session reset. Send a message first, then select shards to verify threshold reconstruction.";
       renderAll(snap);
     } catch (err) {
       showBanner(err.message);
@@ -1004,39 +1145,12 @@ function wireEvents() {
         shard_indices: indices,
         tamper_shard_index: tamperVal === "" ? null : Number(tamperVal),
       };
-      const proof = await apiJson("/api/prove-threshold", {
+      state.lastProof = await apiJson("/api/prove-threshold", {
         method: "POST",
         body: JSON.stringify(body),
       });
-
-      clearChildren(el.proofOutput);
-      el.proofOutput.className = "proof-output " + (proof.reconstructed ? "pass" : "fail");
-
-      const verdictEl = document.createElement("div");
-      verdictEl.textContent = proof.verdict;
-      el.proofOutput.appendChild(verdictEl);
-
-      const summaryEl = document.createElement("div");
-      summaryEl.className = "proof-recovered";
-      if (proof.reconstructed) {
-        summaryEl.textContent =
-          "Verified shards=[" +
-          proof.verified_indices.join(",") +
-          "] | BLAKE3=" +
-          proof.recovered_digest_prefix +
-          " | Plaintext: " +
-          proof.recovered_text;
-      } else {
-        summaryEl.textContent =
-          "Verified=" +
-          proof.verified_count +
-          "/" +
-          proof.threshold_k +
-          " | Rejected=[" +
-          proof.rejected_indices.join(",") +
-          "] | Recovered plaintext: [NONE, 0 BITS]";
-      }
-      el.proofOutput.appendChild(summaryEl);
+      state.proofResetFlag = false;
+      renderProofOutput();
     } catch (err) {
       showBanner(err.message);
     } finally {
@@ -1046,6 +1160,7 @@ function wireEvents() {
 }
 
 async function init() {
+  applyStaticTranslations();
   wireEvents();
   try {
     const snap = await apiJson("/api/state", { method: "GET" });
@@ -1054,7 +1169,7 @@ async function init() {
     }
     renderAll(snap);
   } catch (err) {
-    showBanner("Failed to load workbench state: " + err.message);
+    showBanner(t("loadErrPrefix") + err.message);
   }
 }
 

@@ -16,6 +16,7 @@ use crate::state::{
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_CSS: &str = include_str!("ui/app.css");
+const I18N_JS: &str = include_str!("ui/i18n.js");
 const APP_JS: &str = include_str!("ui/app.js");
 
 const CSP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -26,6 +27,7 @@ pub fn build_router(state: WorkbenchState) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/assets/app.css", get(serve_css))
+        .route("/assets/i18n.js", get(serve_i18n))
         .route("/assets/app.js", get(serve_js))
         .route("/api/state", get(get_state))
         .route("/api/send", post(post_send))
@@ -180,6 +182,16 @@ async fn serve_css() -> impl IntoResponse {
             HeaderValue::from_static("text/css; charset=utf-8"),
         )],
         APP_CSS,
+    )
+}
+
+async fn serve_i18n() -> impl IntoResponse {
+    (
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        I18N_JS,
     )
 }
 

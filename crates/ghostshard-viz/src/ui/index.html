@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GhostShard Cryptographic Workbench</title>
+  <title>GhostShard 零服务器后量子碎纸作战台</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
@@ -24,19 +24,26 @@
           </svg>
         </span>
         <span class="brand-title">GhostShard</span>
-        <span class="brand-subtitle">3-of-9 post-quantum shard workbench</span>
+        <span class="brand-subtitle" data-i18n="brandSubtitle">3-of-9 后量子碎纸通信演练台</span>
       </div>
 
       <div class="topbar-controls">
         <div class="segmented" role="radiogroup" aria-label="Transport carrier mode">
           <input type="radio" id="mode-sandbox" name="transport-mode" value="sandbox" checked>
-          <label for="mode-sandbox">Sandbox carriers</label>
+          <label for="mode-sandbox" data-i18n="modeSandbox">本地沙盒演练</label>
           <input type="radio" id="mode-live" name="transport-mode" value="live">
-          <label for="mode-live">Live public net</label>
+          <label for="mode-live" data-i18n="modeLive">真实公网传输</label>
         </div>
 
-        <button type="button" id="btn-health" class="btn-secondary">Probe live carriers</button>
-        <button type="button" id="btn-reset" class="btn-secondary">Reset session</button>
+        <button type="button" id="btn-health" class="btn-secondary" data-i18n="btnHealth">探测公网载体</button>
+        <button type="button" id="btn-reset" class="btn-secondary" data-i18n="btnReset">重置会话</button>
+
+        <label class="sr-only" for="lang-select" data-i18n="langAria">界面语言选择</label>
+        <select id="lang-select" class="select-input" aria-label="Language">
+          <option value="zh-CN">简体中文</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+        </select>
       </div>
     </div>
   </header>
@@ -47,8 +54,8 @@
     <section class="column column-left" aria-label="Messaging and carrier fault controls">
       <div class="panel">
         <div class="panel-head">
-          <h2>Encrypted peer channel</h2>
-          <span id="channel-summary" class="panel-meta">846 B uniform wire shards, ML-KEM-768 + X25519</span>
+          <h2 data-i18n="channelTitle">端到端加密聊天室</h2>
+          <span id="channel-summary" class="panel-meta" data-i18n="channelSummary">恒定 846 字节均匀密文片，ML-KEM-768 + X25519 混合后量子</span>
         </div>
 
         <div id="chat-log" class="chat-log" aria-live="polite" aria-label="Decrypted message transcript"></div>
@@ -57,67 +64,66 @@
           <div class="composer-row">
             <div class="segmented" role="radiogroup" aria-label="Active sender">
               <input type="radio" id="sender-bob" name="sender-peer" value="bob" checked>
-              <label for="sender-bob">Bob to Alice</label>
+              <label for="sender-bob" data-i18n="senderBobToAlice">Bob 发给 Alice</label>
               <input type="radio" id="sender-alice" name="sender-peer" value="alice">
-              <label for="sender-alice">Alice to Bob</label>
+              <label for="sender-alice" data-i18n="senderAliceToBob">Alice 发给 Bob</label>
             </div>
 
-            <label class="sr-only" for="quick-sample">Sample payload</label>
+            <label class="sr-only" for="quick-sample" data-i18n="samplePlaceholder">快速填入测试消息</label>
             <select id="quick-sample" class="select-input">
-              <option value="">Insert test payload...</option>
-              <option value="Meet at Pier 7 at 19:30. Rotate dead-drop coordinates immediately.">Standard dispatch</option>
-              <option value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">Repeated byte entropy test (60x A)</option>
-              <option value="你好六本豆，这是一条穿过零服务器公海碎纸通道的后量子加密中文消息。">Chinese UTF-8 post-quantum payload</option>
-              <option value="<img src=x onerror=alert(1)> <script>void(0)</script>">XSS literal safety probe</option>
+              <option value="" data-i18n="samplePlaceholder">快速填入测试消息...</option>
+              <option value="sampleStandard" data-i18n="sampleStandard">标准暗号消息</option>
+              <option value="sampleEntropy" data-i18n="sampleEntropy">重复字符熵值测试（60 个 A）</option>
+              <option value="sampleZh" data-i18n="sampleZh">中文后量子加密消息</option>
+              <option value="sampleXss" data-i18n="sampleXss">XSS 注入防护测试（纯文本验证）</option>
             </select>
           </div>
 
           <div class="composer-input-row">
-            <label class="sr-only" for="msg-input">Message plaintext</label>
+            <label class="sr-only" for="msg-input" data-i18n="msgPlaceholder">输入消息</label>
             <input
               id="msg-input"
               type="text"
               class="text-input"
               maxlength="1800"
-              placeholder="Type a message to shred into 9 shards..."
+              placeholder="输入消息，自动加密切碎成 9 片并散播..."
+              data-i18n-placeholder="msgPlaceholder"
               autocomplete="off"
               required
             >
-            <button type="submit" id="btn-send" class="btn-primary">Encrypt and scatter</button>
+            <button type="submit" id="btn-send" class="btn-primary" data-i18n="btnSend">加密碎纸并发送</button>
           </div>
         </form>
       </div>
 
       <div class="panel">
         <div class="panel-head">
-          <h2>Adversarial carrier control</h2>
-          <label class="sr-only" for="fault-preset">Fault injection preset</label>
+          <h2 data-i18n="carrierTitle">极端断网与投毒模拟</h2>
+          <label class="sr-only" for="fault-preset" data-i18n="carrierTitle">故障预设</label>
           <select id="fault-preset" class="select-input">
-            <option value="healthy">Healthy dual carriers</option>
-            <option value="kill-a">Kill Carrier A (BT DHT blackout)</option>
-            <option value="kill-b">Kill Carrier B (Relay blackout)</option>
-            <option value="chaos-a">Carrier A dead + 60% poison on B</option>
-            <option value="double-blackout">Double blackout (quorum failure)</option>
+            <option value="healthy" data-i18n="presetHealthy">双载体健康在线（默认）</option>
+            <option value="kill-a" data-i18n="presetKillA">彻底切断载体 A（模拟 BT 网络被封）</option>
+            <option value="kill-b" data-i18n="presetKillB">彻底切断载体 B（模拟公网中继瘫痪）</option>
+            <option value="chaos-a" data-i18n="presetChaosA">载体 A 断网 + 载体 B 遭 60% 主动投毒</option>
+            <option value="double-blackout" data-i18n="presetDoubleBlackout">双载体同时断网（验证必然失败边界）</option>
           </select>
         </div>
 
-        <p id="carrier-mode-note" class="section-note">
-          Sandbox carriers simulate heterogeneous public networks deterministically. Cutting an entire carrier still preserves 4 or 5 honest shards above the k=3 threshold.
-        </p>
+        <p id="carrier-mode-note" class="section-note"></p>
 
         <div id="carrier-controls" class="carrier-list"></div>
 
         <div id="live-health-block" class="health-block" hidden>
-          <h3>Live public carrier probe results</h3>
+          <h3 data-i18n="healthTitle">真实公网载体探测结果</h3>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Carrier</th>
-                  <th>Endpoint</th>
-                  <th>Status</th>
-                  <th>RTT</th>
-                  <th>Detail</th>
+                  <th data-i18n="thCarrier">载体类型</th>
+                  <th data-i18n="thEndpoint">公网节点地址</th>
+                  <th data-i18n="thStatus">状态</th>
+                  <th data-i18n="thRtt">耗时</th>
+                  <th data-i18n="thDetail">详情</th>
                 </tr>
               </thead>
               <tbody id="health-tbody"></tbody>
@@ -128,19 +134,19 @@
 
       <div class="panel">
         <div class="panel-head">
-          <h2>Post-quantum ratchet ledger</h2>
-          <span class="panel-meta">Domain-separated epoch seeds</span>
+          <h2 data-i18n="ratchetTitle">后量子双棘轮状态账本</h2>
+          <span class="panel-meta" data-i18n="ratchetMeta">代际根密钥域分离，防异步丢包失步</span>
         </div>
 
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
-                <th>Peer</th>
-                <th>Role</th>
-                <th>TX epoch / seq</th>
-                <th>RX epoch / seq</th>
-                <th>Active probe slots</th>
+                <th data-i18n="thPeer">通信方</th>
+                <th data-i18n="thRole">角色</th>
+                <th data-i18n="thTx">发送代次 / 序号</th>
+                <th data-i18n="thRx">接收代次 / 序号</th>
+                <th data-i18n="thProbes">活跃前瞻探针</th>
               </tr>
             </thead>
             <tbody id="ratchet-tbody"></tbody>
@@ -150,8 +156,8 @@
 
       <div class="panel">
         <div class="panel-head">
-          <h2>Protocol audit feed</h2>
-          <span class="panel-meta">Zero plaintext or key material emitted</span>
+          <h2 data-i18n="auditTitle">协议内核安全审计流</h2>
+          <span class="panel-meta" data-i18n="auditMeta">仅输出脱敏事件，绝不含明文与密钥</span>
         </div>
 
         <div id="audit-feed" class="audit-feed" aria-label="Sanitized protocol core telemetry"></div>
@@ -161,8 +167,8 @@
     <section class="column column-right" aria-label="Shard pipeline and cryptographic proofs">
       <div class="panel">
         <div class="panel-head">
-          <h2>Live 9-shard coordinate pipeline</h2>
-          <span id="trace-meta" class="panel-meta">Awaiting first dispatch</span>
+          <h2 data-i18n="pipelineTitle">9 片碎纸实时跳频路由图</h2>
+          <span id="trace-meta" class="panel-meta" data-i18n="traceAwaiting">等待首条消息发出</span>
         </div>
 
         <div id="pipeline-svg-wrap" class="pipeline-svg-wrap" aria-label="Visual shard routing topology"></div>
@@ -172,52 +178,53 @@
 
       <div class="panel">
         <div class="panel-head">
-          <h2>Interactive threshold proof</h2>
-          <span class="panel-meta">Runs real Rust GF(256) Shamir + Reed-Solomon</span>
+          <h2 data-i18n="proofTitle">交互式门限密码学验证</h2>
+          <span class="panel-meta" data-i18n="proofMeta">直接调用真实 Rust 内核（GF(256) Shamir + Reed-Solomon）</span>
         </div>
 
-        <p class="section-note">
-          Select any combination of shards from the latest message below. Fewer than 3 shards mathematically yield zero plaintext bits; any 3 valid shards reconstruct cleanly.
+        <p class="section-note" data-i18n="proofNote">
+          在下方任意勾选最新消息的若干分片：少于 3 片在数学上信息熵为零（绝对还原不出任何 1 比特）；任选任意 3 片有效分片（哪怕全是校验片）均可瞬间无损还原。
         </p>
 
         <div id="proof-selector" class="proof-selector" role="group" aria-label="Select shards for reconstruction proof"></div>
 
         <div class="proof-actions">
           <label class="checkbox-inline" for="tamper-select">
-            <span>Flip 1 bit in shard:</span>
+            <span data-i18n="tamperLabel">篡改测试（翻转 1 比特）：</span>
             <select id="tamper-select" class="select-input">
-              <option value="">None (intact wire blobs)</option>
+              <option value="" data-i18n="tamperNone">不篡改（使用原始密文片）</option>
             </select>
           </label>
-          <button type="button" id="btn-prove" class="btn-primary">Verify selected subset</button>
+          <button type="button" id="btn-prove" class="btn-primary" data-i18n="btnProve">用真实内核验证所选分片</button>
         </div>
 
-        <div id="proof-output" class="proof-output" role="status" aria-live="polite">
-          Select shards and run verification to execute a real ghostshard-core reconstruction check.
+        <div id="proof-output" class="proof-output" role="status" aria-live="polite" data-i18n="proofPlaceholder">
+          勾选上方任意分片并点击验证，将运行真实的 ghostshard-core 门限重组引擎。
         </div>
       </div>
 
       <div class="panel">
         <div class="panel-head">
-          <h2>Wire shard forensic inspector</h2>
-          <span id="inspector-meta" class="panel-meta">Click any shard above to inspect its 846-byte wire payload</span>
+          <h2 data-i18n="inspectorTitle">846 字节密文分片法证检视器</h2>
+          <span id="inspector-meta" class="panel-meta" data-i18n="inspectorEmptyMeta">点击上方任意分片卡片，即可检视其公海传输的 846 字节原始密文</span>
         </div>
 
         <div id="inspector-facts" class="facts-grid"></div>
 
         <div class="entropy-row">
-          <span class="entropy-label">Measured Shannon entropy</span>
+          <span class="entropy-label" data-i18n="entropyLabel">实测香农随机熵（理论上限 8.000）</span>
           <div class="entropy-track" aria-hidden="true">
             <div id="entropy-fill" class="entropy-fill"></div>
           </div>
           <span id="entropy-value" class="entropy-value">0.000 / 8.000 bits/B</span>
         </div>
 
-        <pre id="hex-dump" class="hex-dump" aria-label="846-byte uniform ciphertext hex dump">No shard selected.</pre>
+        <pre id="hex-dump" class="hex-dump" aria-label="846-byte uniform ciphertext hex dump" data-i18n="inspectorNoShard">尚未选中任何分片。</pre>
       </div>
     </section>
   </main>
 
+  <script src="/assets/i18n.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </body>
 </html>

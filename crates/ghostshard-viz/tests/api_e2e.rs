@@ -40,6 +40,18 @@ async fn workbench_security_headers_fault_survival_and_threshold_proof_e2e() {
         "nosniff"
     );
 
+    let i18n_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/i18n.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(i18n_res.status(), StatusCode::OK);
+
     // 2. Cut Carrier A completely offline + inject 35% active poisoning on Carrier B!
     let kill_a = app
         .clone()
