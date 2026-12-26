@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Cross-device zero-server encrypted messenger with multi-contact Argon2id vault, offline outbox retry, QR pairing, and long-text/image chunking."
 
 [[bin]]

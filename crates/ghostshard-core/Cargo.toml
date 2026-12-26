@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Zero-server, post-quantum, erasure-coded coordinate-hopping messaging protocol core."
 
 [dependencies]

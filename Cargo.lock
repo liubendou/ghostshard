@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "ghostshard-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "ghostshard-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "clap",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "ghostshard-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "ghostshard-courier"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "ghostshard-substrates"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "ghostshard-viz"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "blake3",

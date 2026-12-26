@@ -1,5 +1,10 @@
 # GhostShard
 
+[![CI](https://github.com/liubendou/ghostshard/actions/workflows/ci.yml/badge.svg)](https://github.com/liubendou/ghostshard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0c6b53.svg)](LICENSE)
+[![Protocol Spec](https://img.shields.io/badge/Protocol-v1.5%20Open%20Spec-224c9b.svg)](PROTOCOL.md)
+[![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20forbid(unsafe)-14191f.svg)](Cargo.toml)
+
 **Zero-Server, Post-Quantum, Erasure-Coded Coordinate-Hopping Private Messaging.**
 
 > **Experimental / Unaudited Cryptography Notice:** GhostShard builds on standard primitives (`FIPS 203 ML-KEM-768`, `X25519`, `XChaCha20-Poly1305`, `BLAKE3`, `Ed25519`, `BIP-340`, `Argon2id`) under `#![forbid(unsafe_code)]`, but the combined protocol and implementation have **not yet undergone a formal third-party cryptographic audit**. Review [`SECURITY.md`](SECURITY.md) before operational use.
@@ -58,7 +63,7 @@ flowchart LR
 
 ## Quickstart
 
-Requires Rust 1.85+ (edition 2024).
+Requires Rust 1.89+ (edition 2024).
 
 ### 1. Launch the Cross-Device Encrypted Messenger (`ghostshard-app`)
 
