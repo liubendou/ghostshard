@@ -6,6 +6,7 @@ members = [
     "crates/ghostshard-courier",
     "crates/ghostshard-cli",
     "crates/ghostshard-viz",
+    "crates/ghostshard-app",
 ]
 
 [workspace.package]

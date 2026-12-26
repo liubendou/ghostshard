@@ -34,7 +34,14 @@ fn cli_pair_init_join_inspect_wrong_passphrase_and_sim_lan_benchmarks() {
     );
     let init_json: Value = serde_json::from_slice(&init_out.stdout).unwrap();
     let invite = init_json["invite"].as_str().unwrap();
-    assert!(invite.starts_with("gs1:"));
+    assert!(invite.starts_with("gs2:"));
+    assert!(
+        invite.len() <= 145,
+        "compact gs2 invite should be ~134 chars, got {}",
+        invite.len()
+    );
+    let alice_fp = init_json["safety_fingerprint"].as_str().unwrap();
+    assert_eq!(alice_fp.len(), 35); // 6 groups of 5 digits separated by '-'
 
     // Verify Unix file permissions are strictly 0600!
     #[cfg(unix)]

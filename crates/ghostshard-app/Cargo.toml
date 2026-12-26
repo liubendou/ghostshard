@@ -1,0 +1,34 @@
+[package]
+name = "ghostshard-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cross-device zero-server encrypted messenger with multi-contact Argon2id vault, offline outbox retry, QR pairing, and long-text/image chunking."
+
+[[bin]]
+name = "ghostshard-app"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = "0.5"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23.1"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize", "getrandom"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ghostshard-core = { path = "../ghostshard-core" }
+ghostshard-substrates = { path = "../ghostshard-substrates" }
+hex = "0.4.3"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+ghostshard-courier = { path = "../ghostshard-courier" }
+tempfile = "3"
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints]
+workspace = true

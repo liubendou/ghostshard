@@ -12,10 +12,11 @@ use ghostshard_core::{
     SubstrateAdapter, SubstrateId, ThresholdConfig,
 };
 use ghostshard_substrates::{
-    BlindRelayConfig, BlindRelayPoolAdapter, DEFAULT_LAN_MULTICAST_ADDR,
-    DEFAULT_PUBLIC_BLIND_RELAYS, FaultProfile, LanGossipAdapter, LanGossipConfig,
-    MainlineDhtAdapter, MainlineDhtConfig, MemoryFaultySubstrate, PlacementStrategy, RouterConfig,
-    ShardDispatchStatus, ShardRouter, probe_bittorrent_dht, probe_blind_relays,
+    BlindCourierAdapter, BlindCourierConfig, BlindRelayConfig, BlindRelayPoolAdapter,
+    DEFAULT_LAN_MULTICAST_ADDR, DEFAULT_PUBLIC_BLIND_RELAYS, FaultProfile, LanGossipAdapter,
+    LanGossipConfig, MainlineDhtAdapter, MainlineDhtConfig, MemoryFaultySubstrate,
+    PlacementStrategy, RouterConfig, ShardDispatchStatus, ShardRouter, probe_bittorrent_dht,
+    probe_blind_relays,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -56,12 +57,15 @@ enum Commands {
         /// UTF-8 message plaintext to send.
         #[arg(long)]
         message: String,
-        /// Carrier mode (`live` = BT DHT + Blind Relays, `relay-only`, `pure-p2p`, `lan`).
+        /// Carrier mode (`live`, `relay-only`, `pure-p2p`, `lan`, or `courier`).
         #[arg(long, value_enum, default_value_t = CarrierMode::Live)]
         mode: CarrierMode,
         /// Optional comma-separated override list of public NIP-01 relay URLs.
         #[arg(long, value_delimiter = ',')]
         relays: Option<Vec<String>>,
+        /// Optional comma-separated self-hosted Blind Courier HTTP(S) URLs (3rd TCP carrier).
+        #[arg(long, value_delimiter = ',')]
+        couriers: Option<Vec<String>>,
         /// Passphrase unlocking the state file (or set GHOSTSHARD_PASSPHRASE).
         #[arg(long, env = "GHOSTSHARD_PASSPHRASE", default_value = "")]
         passphrase: String,
@@ -77,6 +81,9 @@ enum Commands {
         /// Optional comma-separated override list of public NIP-01 relay URLs.
         #[arg(long, value_delimiter = ',')]
         relays: Option<Vec<String>>,
+        /// Optional comma-separated self-hosted Blind Courier HTTP(S) URLs (3rd TCP carrier).
+        #[arg(long, value_delimiter = ',')]
+        couriers: Option<Vec<String>>,
         /// Keep polling continuously until Ctrl-C.
         #[arg(long)]
         watch: bool,
@@ -143,11 +150,14 @@ enum PairAction {
         /// Total shards `n`.
         #[arg(long, default_value_t = DEFAULT_TOTAL_SHARDS_N)]
         n: u8,
+        /// Emit legacy full 1,670-char `gs1:` invite instead of 12x compact 134-char `gs2:` invite.
+        #[arg(long)]
+        full_invite: bool,
         /// Passphrase protecting the state file (or set GHOSTSHARD_PASSPHRASE).
         #[arg(long, env = "GHOSTSHARD_PASSPHRASE", default_value = "")]
         passphrase: String,
     },
-    /// Join an existing Initiator's `gs1:...` invite and save the Responder state file.
+    /// Join an existing Initiator's `gs2:...` or `gs1:...` invite and save the Responder state file.
     Join {
         /// Out-of-band `gs1:...` pairing invite string.
         #[arg(long)]
@@ -195,6 +205,7 @@ enum CarrierMode {
     RelayOnly,
     PureP2p,
     Lan,
+    Courier,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
@@ -252,12 +263,19 @@ async fn run(cli: Cli) -> Result<(), String> {
                 out,
                 k,
                 n,
+                full_invite,
                 passphrase,
             } => {
                 warn_if_empty_passphrase(&passphrase, json_mode);
+                let _lock = storage::StateFileLock::acquire(&out)?;
                 let cfg = ThresholdConfig::new(k, n).map_err(|e| e.to_string())?;
                 let (session, invite) = Session::new_initiator(cfg).map_err(|e| e.to_string())?;
-                let invite_str = storage::encode_invite(&invite)?;
+                let invite_str = if full_invite {
+                    storage::encode_full_invite(&invite)?
+                } else {
+                    let compact = invite.to_compact().map_err(|e| e.to_string())?;
+                    storage::encode_compact_invite(&compact)
+                };
                 storage::save_sealed_session(&session, &out, passphrase.as_bytes())?;
                 if json_mode {
                     println!(
@@ -267,15 +285,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                             "state_file": out.display().to_string(),
                             "threshold_k": k,
                             "total_n": n,
+                            "safety_fingerprint": session.safety_fingerprint(),
                             "invite": invite_str
                         })
                     );
                 } else {
                     println!(
-                        "Initiator state saved (0600, AEAD-sealed): {}",
+                        "Initiator state saved (0600, Argon2id + AEAD): {}",
                         out.display()
                     );
                     println!("Threshold: {k}-of-{n} | Wire shard size: 846 bytes");
+                    println!("Safety Fingerprint: {}", session.safety_fingerprint());
                     println!("\nShare this one-time out-of-band pairing invite:\n{invite_str}");
                 }
                 Ok(())
@@ -288,9 +308,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                 passphrase,
             } => {
                 warn_if_empty_passphrase(&passphrase, json_mode);
+                let _lock = storage::StateFileLock::acquire(&out)?;
                 let cfg = ThresholdConfig::new(k, n).map_err(|e| e.to_string())?;
-                let decoded = storage::decode_invite(&invite)?;
-                let session = Session::from_invite(&decoded, cfg).map_err(|e| e.to_string())?;
+                let session = match storage::decode_invite(&invite)? {
+                    storage::DecodedInvite::Full(full) => {
+                        Session::from_invite(&full, cfg).map_err(|e| e.to_string())?
+                    }
+                    storage::DecodedInvite::Compact(compact) => {
+                        Session::from_compact_invite(&compact, cfg).map_err(|e| e.to_string())?
+                    }
+                };
                 storage::save_sealed_session(&session, &out, passphrase.as_bytes())?;
                 if json_mode {
                     println!(
@@ -299,14 +326,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                             "role": "Responder",
                             "state_file": out.display().to_string(),
                             "threshold_k": k,
-                            "total_n": n
+                            "total_n": n,
+                            "safety_fingerprint": session.safety_fingerprint()
                         })
                     );
                 } else {
                     println!(
-                        "Responder state saved (0600, AEAD-sealed): {}",
+                        "Responder state saved (0600, Argon2id + AEAD): {}",
                         out.display()
                     );
+                    println!("Safety Fingerprint: {}", session.safety_fingerprint());
                     println!("Paired successfully! Ready for zero-server post-quantum messaging.");
                 }
                 Ok(())
@@ -343,10 +372,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             message,
             mode,
             relays,
+            couriers,
             passphrase,
         } => {
+            let _lock = storage::StateFileLock::acquire(&state)?;
             let mut session = storage::load_sealed_session(&state, passphrase.as_bytes())?;
-            let router = build_router(mode, relays).await?;
+            let router = build_router(mode, relays, couriers).await?;
             let report = router
                 .send_message(&mut session, message.as_bytes(), unix_now())
                 .await
@@ -397,21 +428,26 @@ async fn run(cli: Cli) -> Result<(), String> {
             state,
             mode,
             relays,
+            couriers,
             watch,
             interval_ms,
             passphrase,
         } => {
-            let mut session = storage::load_sealed_session(&state, passphrase.as_bytes())?;
-            let router = build_router(mode, relays).await?;
+            let router = build_router(mode, relays, couriers).await?;
 
             loop {
-                let poll = router
-                    .poll_receive(&mut session)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !poll.delivered_messages.is_empty() {
-                    storage::save_sealed_session(&session, &state, passphrase.as_bytes())?;
-                }
+                let poll = {
+                    let _lock = storage::StateFileLock::acquire(&state)?;
+                    let mut session = storage::load_sealed_session(&state, passphrase.as_bytes())?;
+                    let p = router
+                        .poll_receive(&mut session)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if !p.delivered_messages.is_empty() {
+                        storage::save_sealed_session(&session, &state, passphrase.as_bytes())?;
+                    }
+                    p
+                };
 
                 if json_mode {
                     let msgs: Vec<_> = poll
@@ -530,7 +566,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let (mut alice, _invite) =
                     Session::new_initiator(cfg).map_err(|e| e.to_string())?;
                 let relay_list = resolve_relays(relays.clone());
-                let router = build_router(mode, Some(relay_list.clone())).await?;
+                let router = build_router(mode, Some(relay_list.clone()), None).await?;
 
                 let outbound = alice
                     .seal_message(b"ghostshard-overnight-retention-probe", unix_now())
@@ -765,8 +801,8 @@ async fn run_bench(
             (ra, rb)
         }
         BenchMode::Live => {
-            let ra = build_router(CarrierMode::Live, relays.clone()).await?;
-            let rb = build_router(CarrierMode::Live, relays).await?;
+            let ra = build_router(CarrierMode::Live, relays.clone(), None).await?;
+            let rb = build_router(CarrierMode::Live, relays, None).await?;
             (ra, rb)
         }
     };
@@ -892,9 +928,10 @@ fn resolve_relays(override_relays: Option<Vec<String>>) -> Vec<String> {
 async fn build_router(
     mode: CarrierMode,
     relays: Option<Vec<String>>,
+    couriers: Option<Vec<String>>,
 ) -> Result<ShardRouter, String> {
     let relay_urls = resolve_relays(relays);
-    let substrates: Vec<Arc<dyn SubstrateAdapter>> = match mode {
+    let mut substrates: Vec<Arc<dyn SubstrateAdapter>> = match mode {
         CarrierMode::Live => {
             let dht = Arc::new(
                 MainlineDhtAdapter::new(MainlineDhtConfig::default()).map_err(|e| e.to_string())?,
@@ -932,7 +969,25 @@ async fn build_router(
             );
             vec![lan]
         }
+        CarrierMode::Courier => Vec::new(),
     };
+
+    if let Some(endpoints) = couriers
+        && !endpoints.is_empty()
+    {
+        let courier = Arc::new(
+            BlindCourierAdapter::new(BlindCourierConfig {
+                endpoints,
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?,
+        );
+        substrates.push(courier);
+    }
+
+    if substrates.is_empty() {
+        return Err("mode `courier` requires at least one `--couriers <URL>` endpoint".into());
+    }
 
     ShardRouter::new(substrates, RouterConfig::default()).map_err(|e| e.to_string())
 }

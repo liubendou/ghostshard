@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GhostShard 零服务器后量子加密信使</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+            <rect x="2" y="2" width="4.5" height="4.5" fill="#0c6b53"></rect>
+            <rect x="7.75" y="2" width="4.5" height="4.5" fill="#0c6b53" opacity="0.4"></rect>
+            <rect x="13.5" y="2" width="4.5" height="4.5" fill="#224c9b"></rect>
+            <rect x="2" y="7.75" width="4.5" height="4.5" fill="#0c6b53" opacity="0.4"></rect>
+            <rect x="7.75" y="7.75" width="4.5" height="4.5" fill="#0c6b53"></rect>
+            <rect x="13.5" y="7.75" width="4.5" height="4.5" fill="#224c9b" opacity="0.45"></rect>
+            <rect x="2" y="13.5" width="4.5" height="4.5" fill="#224c9b" opacity="0.45"></rect>
+            <rect x="7.75" y="13.5" width="4.5" height="4.5" fill="#224c9b"></rect>
+            <rect x="13.5" y="13.5" width="4.5" height="4.5" fill="#0c6b53"></rect>
+          </svg>
+        </span>
+        <span class="brand-title">GhostShard</span>
+        <span id="profile-label" class="brand-subtitle" data-i18n="appSubtitle">零服务器后量子加密信使</span>
+      </div>
+
+      <div class="topbar-controls">
+        <button type="button" id="btn-sync" class="btn-secondary" hidden data-i18n="btnSync">立即同步</button>
+        <button type="button" id="btn-settings" class="btn-secondary" hidden data-i18n="btnSettings">载体设置</button>
+        <button type="button" id="btn-lock" class="btn-secondary" hidden data-i18n="btnLock">锁定保险库</button>
+        <label class="sr-only" for="lang-select" data-i18n="langAria">界面语言</label>
+        <select id="lang-select" class="select-input" aria-label="Language">
+          <option value="zh-CN">简体中文</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+        </select>
+      </div>
+    </div>
+  </header>
+
+  <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+  <!-- Vault Unlock / First-Time Creation View -->
+  <main id="vault-gate" class="vault-gate">
+    <section class="vault-sheet">
+      <h1 id="vault-heading" data-i18n="vaultCreateTitle">创建本地加密保险库</h1>
+      <p id="vault-desc" class="section-note" data-i18n="vaultCreateDesc">
+        所有联系人密钥、双棘轮状态与本地聊天记录均使用 Argon2id + XChaCha20-Poly1305 加密保存于本机 0600 文件，不上传任何中心服务器。
+      </p>
+
+      <form id="unlock-form" class="stack-form">
+        <div id="display-name-field" class="field">
+          <label for="input-display-name" data-i18n="fieldProfileName">本机昵称（仅本地可见）</label>
+          <input id="input-display-name" type="text" class="text-input" maxlength="48" placeholder="例如：六本豆" data-i18n-placeholder="phProfileName" autocomplete="off">
+        </div>
+
+        <div class="field">
+          <label for="input-passphrase" data-i18n="fieldPassphrase">保险库主口令</label>
+          <input id="input-passphrase" type="password" class="text-input" maxlength="256" placeholder="输入用于加密本机密钥库的主口令" data-i18n-placeholder="phPassphrase" required autocomplete="current-password">
+        </div>
+
+        <button type="submit" id="btn-unlock" class="btn-primary" data-i18n="btnUnlockCreate">创建并解锁保险库</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Main Unlocked Cross-Device Messenger -->
+  <main id="messenger-shell" class="messenger-shell" hidden>
+    <aside class="sidebar" aria-label="Contacts">
+      <div class="sidebar-head">
+        <h2 data-i18n="contactsHeading">加密联系人</h2>
+        <button type="button" id="btn-open-pair" class="btn-primary btn-compact" data-i18n="btnAddContact">添加 / 配对</button>
+      </div>
+
+      <div id="transport-summary" class="transport-bar"></div>
+      <div id="contact-list" class="contact-list" role="listbox" aria-label="Paired contacts"></div>
+    </aside>
+
+    <section class="chat-pane" aria-label="Conversation">
+      <div id="chat-empty-state" class="chat-empty-state">
+        <h2 data-i18n="emptyChatTitle">选择联系人或扫码配对</h2>
+        <p class="section-note" data-i18n="emptyChatDesc">
+          点击左侧「添加 / 配对」生成 134 字符 gs2 短配对码与二维码发给好友，或粘贴好友发来的配对码即可建立零服务器后量子通道。
+        </p>
+      </div>
+
+      <div id="chat-active" class="chat-active" hidden>
+        <div class="chat-header">
+          <div class="chat-peer-info">
+            <h2 id="active-peer-name"></h2>
+            <span id="active-peer-epochs" class="panel-meta"></span>
+          </div>
+          <div class="safety-box">
+            <span class="safety-label" data-i18n="safetyLabel">安全指纹（语音核对防中间人）</span>
+            <span id="active-peer-fp" class="safety-code"></span>
+          </div>
+        </div>
+
+        <div id="message-stream" class="message-stream" aria-live="polite"></div>
+
+        <form id="composer-form" class="composer">
+          <div id="attachment-bar" class="attachment-bar" hidden>
+            <span id="attachment-name"></span>
+            <button type="button" id="btn-clear-attachment" class="btn-secondary btn-compact" data-i18n="btnRemoveFile">移除图片</button>
+          </div>
+
+          <div class="composer-row">
+            <label class="file-picker" for="file-input">
+              <span data-i18n="btnAttachImage">图片附件</span>
+              <input id="file-input" type="file" accept="image/png,image/webp,image/jpeg" hidden>
+            </label>
+            <label class="sr-only" for="chat-input" data-i18n="phMessage">输入加密消息</label>
+            <textarea
+              id="chat-input"
+              rows="2"
+              class="textarea-input"
+              maxlength="120000"
+              placeholder="输入任意长度文本（超长自动分片为恒定 846B 密文）或附带图片..."
+              data-i18n-placeholder="phMessage"
+            ></textarea>
+            <button type="submit" id="btn-send-msg" class="btn-primary" data-i18n="btnSendMsg">加密发送</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- Pairing Modal (Create gs2 QR OR Join Friend's Invite) -->
+  <dialog id="pair-dialog" class="modal">
+    <div class="modal-head">
+      <h2 data-i18n="pairModalTitle">无服务器带外配对（gs2 短码 + 二维码）</h2>
+      <button type="button" id="btn-close-pair" class="btn-secondary btn-compact" data-i18n="btnClose">关闭</button>
+    </div>
+
+    <div class="segmented modal-tabs" role="radiogroup" aria-label="Pairing action">
+      <input type="radio" id="tab-create" name="pair-tab" value="create" checked>
+      <label for="tab-create" data-i18n="tabCreateInvite">发起新配对（生成二维码）</label>
+      <input type="radio" id="tab-join" name="pair-tab" value="join">
+      <label for="tab-join" data-i18n="tabJoinInvite">输入好友配对码</label>
+    </div>
+
+    <div id="panel-create" class="modal-body">
+      <form id="create-contact-form" class="stack-form">
+        <div class="field">
+          <label for="input-create-name" data-i18n="fieldFriendName">给对方起个备注名</label>
+          <input id="input-create-name" type="text" class="text-input" maxlength="48" placeholder="例如：好友 Bob" data-i18n-placeholder="phFriendName" required autocomplete="off">
+        </div>
+        <button type="submit" id="btn-generate-invite" class="btn-primary" data-i18n="btnGenerateInvite">生成 gs2 短配对码与二维码</button>
+      </form>
+
+      <div id="generated-invite-box" class="invite-result" hidden>
+        <div class="qr-wrap">
+          <img id="generated-qr-img" alt="GhostShard gs2 pairing QR code" width="220" height="220">
+        </div>
+        <div class="invite-details">
+          <div class="fact-key" data-i18n="labelInviteString">134 字符紧凑配对码（一次性，带外发送给好友）</div>
+          <textarea id="generated-invite-text" class="code-box" rows="3" readonly></textarea>
+          <div class="fact-key" data-i18n="safetyLabel">安全指纹（语音核对防中间人）</div>
+          <div id="generated-fp-text" class="safety-code"></div>
+          <button type="button" id="btn-copy-invite" class="btn-secondary" data-i18n="btnCopyInvite">复制配对码</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="panel-join" class="modal-body" hidden>
+      <form id="join-contact-form" class="stack-form">
+        <div class="field">
+          <label for="input-join-name" data-i18n="fieldFriendName">给对方起个备注名</label>
+          <input id="input-join-name" type="text" class="text-input" maxlength="48" placeholder="例如：好友 Alice" data-i18n-placeholder="phFriendName" required autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="input-join-invite" data-i18n="fieldPasteInvite">粘贴好友的 gs2: 或 gs1: 配对码</label>
+          <textarea id="input-join-invite" class="code-box" rows="3" placeholder="gs2:..." required></textarea>
+        </div>
+        <button type="submit" id="btn-join-invite" class="btn-primary" data-i18n="btnJoinInvite">验证并建立加密通道</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Carrier Transport Settings Modal -->
+  <dialog id="settings-dialog" class="modal">
+    <div class="modal-head">
+      <h2 data-i18n="settingsTitle">公海载体与盲人邮差设置</h2>
+      <button type="button" id="btn-close-settings" class="btn-secondary btn-compact" data-i18n="btnClose">关闭</button>
+    </div>
+
+    <form id="settings-form" class="stack-form modal-body">
+      <div class="field">
+        <label for="select-carrier-mode" data-i18n="fieldCarrierMode">传输载体模式</label>
+        <select id="select-carrier-mode" class="select-input">
+          <option value="live" data-i18n="optLive">公网混合（BT DHT + 公网盲墙中继 + 可选盲人邮差）</option>
+          <option value="relay-only" data-i18n="optRelayOnly">仅公网盲墙中继（跳过 UDP BT DHT）</option>
+          <option value="courier" data-i18n="optCourier">自托管盲人邮差节点（纯 TCP/HTTP(S) 极速稳定）</option>
+          <option value="lan" data-i18n="optLan">零公网局域网多播（Wi-Fi / 断网直传）</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="input-couriers" data-i18n="fieldCouriers">盲人邮差节点地址（每行一个 http:// 或 https://）</label>
+        <textarea id="input-couriers" class="code-box" rows="2" placeholder="http://127.0.0.1:8799"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="input-relays" data-i18n="fieldRelays">公网盲墙中继列表（每行一个 wss://）</label>
+        <textarea id="input-relays" class="code-box" rows="4"></textarea>
+      </div>
+
+      <button type="submit" id="btn-save-settings" class="btn-primary" data-i18n="btnSaveSettings">保存载体配置</button>
+    </form>
+  </dialog>
+
+  <script src="/assets/i18n.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>
