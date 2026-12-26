@@ -3,7 +3,6 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
 use serde::{Deserialize, Serialize};
@@ -13,6 +12,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::CoreError;
 use crate::hopping::{MAX_HISTORY_EPOCHS, MAX_SKIPPED_SLOTS};
 use crate::kdf::derive_key32;
+use crate::pairing::{
+    CompactPairingInvite, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES, PairingInvite,
+    compute_ek_commitment, parse_mlkem_ek,
+};
 use crate::types::{PROTOCOL_VERSION, PeerRole, SecretBytes32, ThresholdConfig};
 
 /// Fixed inner header length inside every decrypted envelope body.
@@ -20,15 +23,6 @@ pub const ENVELOPE_HEADER_BYTES: usize = 66;
 
 /// Outer nonce (24B) + Poly1305 tag (16B) framing every fixed-size encrypted envelope.
 pub const ENVELOPE_AEAD_OVERHEAD_BYTES: usize = 40;
-
-/// FIPS 203 ML-KEM-768 ciphertext byte length.
-pub const MLKEM768_CT_BYTES: usize = 1088;
-
-/// FIPS 203 ML-KEM-768 encapsulation key byte length.
-pub const MLKEM768_EK_BYTES: usize = 1184;
-
-/// Serialized `PairingInvite` exact byte length: version(1) + root(32) + x25519_pk(32) + mlkem_ek(1184).
-pub const PAIRING_INVITE_BYTES: usize = 1 + 32 + 32 + MLKEM768_EK_BYTES; // 1249
 
 const FLAG_NONE: u8 = 0x00;
 const FLAG_KEM_CIPHERTEXT: u8 = 0x01;
@@ -43,74 +37,6 @@ const DOMAIN_CONTENT_ADVANCE: &str = "ghostshard.v1.content.advance_epoch";
 const DOMAIN_MSG_KEY: &str = "ghostshard.v1.msg.key";
 const DOMAIN_MSG_NEXT_CHAIN: &str = "ghostshard.v1.msg.next_chain";
 const ENVELOPE_AAD_PREFIX: &[u8] = b"ghostshard.v1.env";
-
-/// Out-of-band pairing invite created by the `Initiator` and imported by the `Responder`.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct PairingInvite {
-    /// 256-bit pre-shared root entropy (post-quantum symmetric bootstrap).
-    pub root_secret: SecretBytes32,
-    /// Initiator's initial X25519 public key.
-    #[zeroize(skip)]
-    pub initiator_x25519_pk: [u8; 32],
-    /// Initiator's initial ML-KEM-768 encapsulation key (1,184 bytes).
-    #[zeroize(skip)]
-    pub initiator_mlkem768_ek: Vec<u8>,
-}
-
-impl PairingInvite {
-    /// Serializes the pairing invite into a compact 1,249-byte versioned binary bundle.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, CoreError> {
-        if self.initiator_mlkem768_ek.len() != MLKEM768_EK_BYTES {
-            return Err(CoreError::InvalidPairingBundle(
-                "initiator ml-kem-768 encapsulation key must be 1184 bytes",
-            ));
-        }
-        let mut out = Vec::with_capacity(PAIRING_INVITE_BYTES);
-        out.push(PROTOCOL_VERSION);
-        out.extend_from_slice(self.root_secret.as_bytes());
-        out.extend_from_slice(&self.initiator_x25519_pk);
-        out.extend_from_slice(&self.initiator_mlkem768_ek);
-        Ok(out)
-    }
-
-    /// Parses and validates a versioned 1,249-byte pairing invite bundle.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
-        if bytes.len() != PAIRING_INVITE_BYTES {
-            return Err(CoreError::InvalidPairingBundle(
-                "pairing invite length must be 1249 bytes",
-            ));
-        }
-        if bytes[0] != PROTOCOL_VERSION {
-            return Err(CoreError::InvalidPairingBundle(
-                "unsupported pairing invite version",
-            ));
-        }
-        let mut root = [0u8; 32];
-        root.copy_from_slice(&bytes[1..33]);
-        let mut x_pk = [0u8; 32];
-        x_pk.copy_from_slice(&bytes[33..65]);
-        let ek_slice = &bytes[65..PAIRING_INVITE_BYTES];
-        // Validate ML-KEM-768 encapsulation key encoding at the boundary.
-        let _ = parse_mlkem_ek(ek_slice)?;
-
-        let invite = Self {
-            root_secret: SecretBytes32::from_bytes(root),
-            initiator_x25519_pk: x_pk,
-            initiator_mlkem768_ek: ek_slice.to_vec(),
-        };
-        root.zeroize();
-        Ok(invite)
-    }
-}
-
-impl fmt::Debug for PairingInvite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairingInvite")
-            .field("root_secret", &"[REDACTED]")
-            .field("mlkem_ek_bytes", &self.initiator_mlkem768_ek.len())
-            .finish()
-    }
-}
 
 /// Output of encrypting one fixed-size envelope.
 pub struct SealedEnvelope {
@@ -261,6 +187,9 @@ pub(crate) struct HybridRatchetSnapshot {
     need_advertise_ek: bool,
     #[zeroize(skip)]
     last_sent_was_kem: bool,
+    #[zeroize(skip)]
+    #[serde(default)]
+    expected_initiator_ek0_commitment: Option<([u8; 32], [u8; 32])>,
 }
 
 struct PeerReceiverKey {
@@ -407,10 +336,16 @@ pub struct HybridRatchet {
     pending_tx_upgrade: Option<PendingTxUpgrade>,
     need_advertise_ek: bool,
     last_sent_was_kem: bool,
+    /// Present only on a `CompactPairingInvite` (`gs2:`) Responder until Initiator's first
+    /// `FLAG_ADVERTISE_EK` (`ek_id = 0`) is cryptographically verified against `(x25519_pk, ek_hash)`.
+    expected_initiator_ek0_commitment: Option<([u8; 32], [u8; 32])>,
 }
 
 impl HybridRatchet {
     /// Generates a new `Initiator` ratchet together with an out-of-band `PairingInvite`.
+    ///
+    /// Automatically advertises `ek_id = 0` on the Initiator's first turn when space permits so
+    /// peers joining via either full `gs1:` or 12x compact `gs2:` invites interoperate seamlessly.
     pub fn new_initiator(config: ThresholdConfig) -> Result<(Self, PairingInvite), CoreError> {
         let root_secret = SecretBytes32::random()?;
         let my_receiver = ReceiverKeySlot::generate(0)?;
@@ -425,13 +360,14 @@ impl HybridRatchet {
             &root_secret,
             my_receiver,
             None,
-            false,
+            true,
+            None,
         );
         drop(root_secret);
         Ok((ratchet, invite))
     }
 
-    /// Creates the matching `Responder` ratchet by consuming an out-of-band `PairingInvite`.
+    /// Creates the matching `Responder` ratchet by consuming a full `PairingInvite` (`gs1:`).
     pub fn from_invite(invite: &PairingInvite, config: ThresholdConfig) -> Result<Self, CoreError> {
         let peer_ek = parse_mlkem_ek(&invite.initiator_mlkem768_ek)?;
         let my_receiver = ReceiverKeySlot::generate(0)?;
@@ -447,6 +383,30 @@ impl HybridRatchet {
             my_receiver,
             Some(peer_receiver),
             true,
+            None,
+        ))
+    }
+
+    /// Creates the matching `Responder` ratchet from a 97-byte `CompactPairingInvite` (`gs2:`).
+    ///
+    /// Pins `(initiator_x25519_pk, initiator_mlkem768_ek_commitment)` and cryptographically
+    /// verifies the Initiator's first advertised ML-KEM-768 encapsulation key against the commitment.
+    pub fn from_compact_invite(
+        invite: &CompactPairingInvite,
+        config: ThresholdConfig,
+    ) -> Result<Self, CoreError> {
+        let my_receiver = ReceiverKeySlot::generate(0)?;
+        Ok(Self::init_internal(
+            PeerRole::Responder,
+            config,
+            &invite.root_secret,
+            my_receiver,
+            None,
+            true,
+            Some((
+                invite.initiator_x25519_pk,
+                invite.initiator_mlkem768_ek_commitment,
+            )),
         ))
     }
 
@@ -457,6 +417,7 @@ impl HybridRatchet {
         my_receiver: ReceiverKeySlot,
         peer_receiver: Option<PeerReceiverKey>,
         need_advertise_ek: bool,
+        expected_initiator_ek0_commitment: Option<([u8; 32], [u8; 32])>,
     ) -> Self {
         let tx = ContentTxChain::from_root(root_secret, role);
         let rx_domain = match role.opposite() {
@@ -477,6 +438,7 @@ impl HybridRatchet {
             pending_tx_upgrade: None,
             need_advertise_ek,
             last_sent_was_kem: false,
+            expected_initiator_ek0_commitment,
         }
     }
 
@@ -789,6 +751,14 @@ impl HybridRatchet {
                 if ext_len != MLKEM768_EK_BYTES {
                     return Err(CoreError::AuthenticationFailed);
                 }
+                if let Some((expected_x_pk, expected_ek_hash)) =
+                    self.expected_initiator_ek0_commitment
+                    && (ext_id != 0
+                        || sender_x25519_pk != expected_x_pk
+                        || compute_ek_commitment(ext_slice) != expected_ek_hash)
+                {
+                    return Err(CoreError::AuthenticationFailed);
+                }
                 let parsed_ek = parse_mlkem_ek(ext_slice)?;
                 let is_newer = self
                     .peer_receiver
@@ -851,6 +821,7 @@ impl HybridRatchet {
             }
             PreparedExtension::UpdatePeerEk(peer_key) => {
                 self.peer_receiver = Some(peer_key);
+                self.expected_initiator_ek0_commitment = None;
             }
         }
 
@@ -944,6 +915,7 @@ impl HybridRatchet {
                 }),
             need_advertise_ek: self.need_advertise_ek,
             last_sent_was_kem: self.last_sent_was_kem,
+            expected_initiator_ek0_commitment: self.expected_initiator_ek0_commitment,
         }
     }
 
@@ -1015,6 +987,7 @@ impl HybridRatchet {
             }),
             need_advertise_ek: snap.need_advertise_ek,
             last_sent_was_kem: snap.last_sent_was_kem,
+            expected_initiator_ek0_commitment: snap.expected_initiator_ek0_commitment,
         })
     }
 }
@@ -1029,18 +1002,6 @@ impl fmt::Debug for HybridRatchet {
             .field("secrets", &"[REDACTED]")
             .finish()
     }
-}
-
-fn parse_mlkem_ek(bytes: &[u8]) -> Result<EncapsulationKey<MlKem768>, CoreError> {
-    if bytes.len() != MLKEM768_EK_BYTES {
-        return Err(CoreError::InvalidPairingBundle(
-            "invalid ml-kem-768 encapsulation key length",
-        ));
-    }
-    let arr = Array::try_from(bytes)
-        .map_err(|_| CoreError::InvalidPairingBundle("malformed ml-kem-768 key array"))?;
-    EncapsulationKey::<MlKem768>::new(&arr)
-        .map_err(|_| CoreError::InvalidPairingBundle("ml-kem-768 encapsulation key failed check"))
 }
 
 fn split_epoch_root(epoch_root: &SecretBytes32, epoch: u32) -> (SecretBytes32, SecretBytes32) {
@@ -1086,29 +1047,6 @@ fn build_envelope_aad(epoch: u32, seq: u64) -> [u8; 29] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pairing_invite_roundtrip_and_version_rejection() {
-        let cfg = ThresholdConfig::default();
-        let (_alice, invite) = HybridRatchet::new_initiator(cfg).unwrap();
-        let encoded = invite.to_bytes().unwrap();
-        assert_eq!(encoded.len(), PAIRING_INVITE_BYTES);
-
-        let decoded = PairingInvite::from_bytes(&encoded).unwrap();
-        assert_eq!(
-            decoded.root_secret.as_bytes(),
-            invite.root_secret.as_bytes()
-        );
-        assert_eq!(decoded.initiator_x25519_pk, invite.initiator_x25519_pk);
-        assert_eq!(decoded.initiator_mlkem768_ek, invite.initiator_mlkem768_ek);
-
-        let mut bad_ver = encoded.clone();
-        bad_ver[0] = 0xFF;
-        assert!(matches!(
-            PairingInvite::from_bytes(&bad_ver),
-            Err(CoreError::InvalidPairingBundle(_))
-        ));
-    }
 
     #[test]
     fn ordinary_and_pq_ratchet_messages_produce_identical_2208_byte_envelopes() {

@@ -5,6 +5,8 @@
 //! This crate is strictly pure-Rust with zero network I/O dependencies. Pluggable public-network
 //! carriers live in downstream crates and implement the `SubstrateAdapter` boundary contract.
 
+/// Transparent multi-envelope chunking and reassembly for long text, images, and attachments.
+pub mod chunking;
 /// Threshold Shamir + Reed-Solomon 846-byte authenticated shard codec.
 pub mod erasure;
 /// Unified error enums for protocol core and substrate boundaries.
@@ -13,7 +15,9 @@ pub mod error;
 pub mod hopping;
 /// Domain-separated BLAKE3 key derivation helpers.
 pub mod kdf;
-/// Hybrid X25519 + FIPS 203 ML-KEM-768 bidirectional content ratchet and pairing.
+/// Full (`gs1:`) and 12x compact (`gs2:`) out-of-band pairing bundles and safety fingerprints.
+pub mod pairing;
+/// Hybrid X25519 + FIPS 203 ML-KEM-768 bidirectional content ratchet.
 pub mod ratchet;
 /// Top-level pure-memory 1v1 session state machine combining ratchets, hopping, and erasure coding.
 pub mod session;
@@ -24,9 +28,18 @@ pub mod substrate;
 /// Protocol constants, branded newtypes, threshold configuration, and sanitized telemetry events.
 pub mod types;
 
+pub use chunking::{
+    AssembledPayload, CHUNK_FRAME_MAGIC, ChunkReassembler, ContentKind, DEFAULT_CHUNK_DATA_BYTES,
+    MAX_TRANSFER_BYTES, ReassemblyOutcome, split_payload_into_envelopes,
+};
 pub use error::{CoreError, SubstrateError};
 pub use hopping::{CoordinateRxTracker, CoordinateTxChain, DEFAULT_LOOKAHEAD_WINDOW, ShardTarget};
-pub use ratchet::{HybridRatchet, PAIRING_INVITE_BYTES, PairingInvite};
+pub use pairing::{
+    COMPACT_PAIRING_INVITE_BYTES, COMPACT_PAIRING_VERSION, CompactPairingInvite, MLKEM768_CT_BYTES,
+    MLKEM768_EK_BYTES, PAIRING_INVITE_BYTES, PairingInvite, compute_ek_commitment,
+    compute_safety_fingerprint,
+};
+pub use ratchet::HybridRatchet;
 pub use session::{
     OutboundMessage, OutboundShard, ProbeSlot, ReceivedMessage, Session, SessionSummary,
 };

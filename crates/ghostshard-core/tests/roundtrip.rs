@@ -257,3 +257,86 @@ fn concurrent_async_burst_stale_acks_trigger_idempotent_kem_retry_with_zero_spli
     assert_eq!(rec.plaintext, b"bob-epoch-1-verified");
     assert_eq!(rec.epoch, 1);
 }
+
+#[test]
+fn compact_gs2_pairing_verifies_ek_commitment_and_advances_pq_epochs_both_ways() {
+    let cfg = ThresholdConfig::default();
+    let (mut alice, full_invite) = Session::new_initiator(cfg).unwrap();
+    let compact = full_invite.to_compact().unwrap();
+    let compact_bytes = compact.to_bytes();
+    assert_eq!(
+        compact_bytes.len(),
+        ghostshard_core::COMPACT_PAIRING_INVITE_BYTES
+    );
+
+    let decoded_compact =
+        ghostshard_core::CompactPairingInvite::from_bytes(&compact_bytes).unwrap();
+    let mut bob = Session::from_compact_invite(&decoded_compact, cfg).unwrap();
+    assert_eq!(alice.safety_fingerprint(), bob.safety_fingerprint());
+
+    // 6 alternating rounds losing 6/9 shards each round -> both sides advance PQ epochs!
+    for round in 0..6u64 {
+        let out_b = bob
+            .seal_message(format!("compact-bob-{round}").as_bytes(), 500 + round)
+            .unwrap();
+        let rec_b = deliver_subset(&mut alice, &out_b, &[0, 4, 8])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_b.plaintext, format!("compact-bob-{round}").as_bytes());
+
+        let out_a = alice
+            .seal_message(format!("compact-alice-{round}").as_bytes(), 600 + round)
+            .unwrap();
+        let rec_a = deliver_subset(&mut bob, &out_a, &[2, 5, 7])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_a.plaintext, format!("compact-alice-{round}").as_bytes());
+    }
+    assert!(alice.tx_epoch() >= 1);
+    assert!(bob.tx_epoch() >= 1);
+
+    // Tampered EK commitment must reject Initiator's advertised EK0!
+    let (mut alice2, invite2) = Session::new_initiator(cfg).unwrap();
+    let mut bad_compact = invite2.to_compact().unwrap();
+    bad_compact.initiator_mlkem768_ek_commitment[0] ^= 0xFF;
+    let mut bob2 = Session::from_compact_invite(&bad_compact, cfg).unwrap();
+    let out_a2 = alice2.seal_message(b"hello-with-ek0", 700).unwrap();
+    let err = deliver_subset(&mut bob2, &out_a2, &[0, 4, 8]).unwrap_err();
+    assert_eq!(err, CoreError::AuthenticationFailed);
+}
+
+#[test]
+fn chunked_long_text_and_binary_transfer_over_constant_846_byte_shards() {
+    use ghostshard_core::{
+        ChunkReassembler, ContentKind, ReassemblyOutcome, split_payload_into_envelopes,
+    };
+
+    let cfg = ThresholdConfig::default();
+    let (mut alice, invite) = Session::new_initiator(cfg).unwrap();
+    let mut bob = Session::from_invite(&invite, cfg).unwrap();
+
+    let long_article = "你好六本豆，这是超过单信封 2KB 上限的长文本透明分片测试！".repeat(120);
+    let frames =
+        split_payload_into_envelopes(ContentKind::Text, long_article.as_bytes(), None).unwrap();
+    assert!(frames.len() >= 10);
+
+    let mut reassembler = ChunkReassembler::new();
+    let mut final_payload = None;
+    for (idx, frame) in frames.iter().enumerate() {
+        let out = bob.seal_message(frame, 900 + idx as u64).unwrap();
+        assert!(
+            out.shards
+                .iter()
+                .all(|s| s.put_request.blob.len() == SHARD_WIRE_BYTES)
+        );
+        let rec = deliver_subset(&mut alice, &out, &[1, 5, 8])
+            .unwrap()
+            .unwrap();
+        if let ReassemblyOutcome::Complete(done) = reassembler.ingest(&rec.plaintext).unwrap() {
+            final_payload = Some(done);
+        }
+    }
+    let done = final_payload.expect("long text transfer must reassemble completely");
+    assert_eq!(done.kind, ContentKind::Text);
+    assert_eq!(done.bytes, long_article.as_bytes());
+}

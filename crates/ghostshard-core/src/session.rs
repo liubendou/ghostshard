@@ -13,7 +13,8 @@ use crate::hopping::{
     CoordinateRxSnapshot, CoordinateRxTracker, CoordinateTxChain, CoordinateTxSnapshot,
     DEFAULT_LOOKAHEAD_WINDOW,
 };
-use crate::ratchet::{HybridRatchet, HybridRatchetSnapshot, PairingInvite};
+use crate::pairing::{CompactPairingInvite, PairingInvite};
+use crate::ratchet::{HybridRatchet, HybridRatchetSnapshot};
 use crate::substrate::{GetShardRequest, PutShardRequest};
 use crate::types::{
     PeerRole, ProtocolEvent, RawShardBlob, SHARD_WIRE_BYTES, SecretBytes32, ShardRejectReason,
@@ -51,6 +52,9 @@ pub struct SessionSummary {
     pub active_probe_slots: usize,
     /// Number of partially accumulated message buffers waiting for `k` shards.
     pub pending_partial_slots: usize,
+    /// Non-secret 30-digit (`6 x 5`) safety number shared identically by both peers for MITM check.
+    #[serde(default)]
+    pub safety_fingerprint: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +63,8 @@ struct SessionSnapshot {
     ratchet: HybridRatchetSnapshot,
     tx_coords: CoordinateTxSnapshot,
     rx_coords: CoordinateRxSnapshot,
+    #[serde(default)]
+    safety_fingerprint: String,
 }
 
 /// One sealed outgoing shard ready to be dispatched to a `SubstrateAdapter`.
@@ -117,12 +123,16 @@ pub struct Session {
     ratchet: HybridRatchet,
     tx_coords: CoordinateTxChain,
     rx_coords: CoordinateRxTracker,
+    safety_fingerprint: String,
     partial_buffers: BTreeMap<(u32, u64), Vec<VerifiedShard>>,
     events: VecDeque<ProtocolEvent>,
 }
 
 impl Session {
     /// Creates a new `Initiator` session together with a serializable out-of-band `PairingInvite`.
+    ///
+    /// Call `invite.to_compact()` to produce a 97-byte QR-friendly `gs2:` invite interoperable
+    /// with [`Self::from_compact_invite`].
     pub fn new_initiator(config: ThresholdConfig) -> Result<(Self, PairingInvite), CoreError> {
         let (ratchet, invite) = HybridRatchet::new_initiator(config)?;
         let tx_coords =
@@ -133,12 +143,14 @@ impl Session {
             config,
             DEFAULT_LOOKAHEAD_WINDOW,
         );
+        let safety_fingerprint = invite.safety_fingerprint();
         Ok((
             Self {
                 config,
                 ratchet,
                 tx_coords,
                 rx_coords,
+                safety_fingerprint,
                 partial_buffers: BTreeMap::new(),
                 events: VecDeque::new(),
             },
@@ -146,7 +158,7 @@ impl Session {
         ))
     }
 
-    /// Creates the matching `Responder` session from an out-of-band `PairingInvite`.
+    /// Creates the matching `Responder` session from a full `PairingInvite` (`gs1:`).
     pub fn from_invite(invite: &PairingInvite, config: ThresholdConfig) -> Result<Self, CoreError> {
         let ratchet = HybridRatchet::from_invite(invite, config)?;
         let tx_coords =
@@ -162,9 +174,40 @@ impl Session {
             ratchet,
             tx_coords,
             rx_coords,
+            safety_fingerprint: invite.safety_fingerprint(),
             partial_buffers: BTreeMap::new(),
             events: VecDeque::new(),
         })
+    }
+
+    /// Creates the matching `Responder` session from a 97-byte `CompactPairingInvite` (`gs2:`).
+    pub fn from_compact_invite(
+        invite: &CompactPairingInvite,
+        config: ThresholdConfig,
+    ) -> Result<Self, CoreError> {
+        let ratchet = HybridRatchet::from_compact_invite(invite, config)?;
+        let tx_coords =
+            CoordinateTxChain::from_root(&invite.root_secret, PeerRole::Responder, config);
+        let rx_coords = CoordinateRxTracker::from_root(
+            &invite.root_secret,
+            PeerRole::Responder,
+            config,
+            DEFAULT_LOOKAHEAD_WINDOW,
+        );
+        Ok(Self {
+            config,
+            ratchet,
+            tx_coords,
+            rx_coords,
+            safety_fingerprint: invite.safety_fingerprint(),
+            partial_buffers: BTreeMap::new(),
+            events: VecDeque::new(),
+        })
+    }
+
+    /// Returns the non-secret 30-digit (`6 x 5`) safety number shared identically by both peers.
+    pub fn safety_fingerprint(&self) -> &str {
+        &self.safety_fingerprint
     }
 
     /// Produces an exact in-memory clone of the cryptographic session state without running
@@ -181,6 +224,7 @@ impl Session {
             ratchet,
             tx_coords,
             rx_coords,
+            safety_fingerprint: self.safety_fingerprint.clone(),
             partial_buffers: BTreeMap::new(),
             events: VecDeque::new(),
         })
@@ -458,6 +502,7 @@ impl Session {
             rx_next_expected_seq: self.rx_coords.next_expected_seq(),
             active_probe_slots: self.rx_coords.active_probe_slots().len(),
             pending_partial_slots: self.partial_buffers.len(),
+            safety_fingerprint: self.safety_fingerprint.clone(),
         }
     }
 
@@ -472,6 +517,7 @@ impl Session {
             ratchet: self.ratchet.export_snapshot(),
             tx_coords: self.tx_coords.export_snapshot(),
             rx_coords: self.rx_coords.export_snapshot(),
+            safety_fingerprint: self.safety_fingerprint.clone(),
         };
         let plaintext = Zeroizing::new(
             serde_json::to_vec(&snapshot)
@@ -569,6 +615,7 @@ impl Session {
             ratchet,
             tx_coords,
             rx_coords,
+            safety_fingerprint: snapshot.safety_fingerprint,
             partial_buffers: BTreeMap::new(),
             events: VecDeque::new(),
         })
