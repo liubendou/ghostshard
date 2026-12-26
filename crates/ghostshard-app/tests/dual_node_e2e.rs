@@ -41,7 +41,8 @@ async fn two_independent_vaults_pair_via_gs2_qr_exchange_chunked_text_image_and_
         .await
         .unwrap();
 
-    // Verify encrypted vault files exist with strict 0600 permissions on Unix!
+    // Verify encrypted vault files exist on all platforms (and strict 0600 permissions on Unix!).
+    assert!(vault_file_path(alice_dir.path()).exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
